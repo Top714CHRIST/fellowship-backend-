@@ -411,7 +411,7 @@ fun main() {
         }
         install(WebSockets) {
             pingPeriod = 15.seconds
-            timeout = 15.seconds
+            timeout = 30.seconds
             maxFrameSize = Long.MAX_VALUE
             masking = false
         }
@@ -728,10 +728,10 @@ fun main() {
                     }
                 } catch (_: Exception) {
                 } finally {
+                    // Room stays alive across brief screen locks or network hiccups;
+                    // explicit termination happens only via /api/rooms/close or 0 MB depletion.
                     room.participants.remove(participant)
-                    if (role == "HOST" && room.isActive) {
-                        enforceRoomCutoff(room, "HOST_LEFT_SECTOR")
-                    } else if (room.isActive) {
+                    if (room.isActive) {
                         broadcastRoomSync(room)
                     }
                 }
@@ -827,7 +827,7 @@ fun main() {
                                     document.getElementById('tokenEngineBadge').innerHTML = 'AGORA TOKEN ENGINE: ' + badge;
                                     document.getElementById('countsBadge').innerHTML =
                                         'ORGANIZATIONS: <b style="color:#00F0FF">' + data.organizations.length +
-                                        '</b>  |  LIVE DEVICES: <b style="color:#00E676">' + data.connectedDevices + '</b>';
+                                        '</b>  |  LIVE DEVICES: <b style="color:#00E676">' + data.connectedDevices + '</b>';
 
                                     let rowsHtml = '';
                                     for (const org of data.organizations) {
