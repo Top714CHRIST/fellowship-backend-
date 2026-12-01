@@ -56,6 +56,10 @@ val DB_JDBC_URL: String = System.getenv("DB_JDBC_URL")?.trim().orEmpty()
 val DB_USER: String = System.getenv("DB_USER")?.trim().orEmpty()
 val DB_PASSWORD: String = System.getenv("DB_PASSWORD")?.trim().orEmpty()
 
+// Mother Command House admin lock (set ADMIN_USERNAME & ADMIN_PASSWORD in Render Environment Group)
+val ADMIN_USERNAME: String = System.getenv("ADMIN_USERNAME")?.trim().orEmpty().ifBlank { "mother" }
+val ADMIN_PASSWORD: String = System.getenv("ADMIN_PASSWORD")?.trim().orEmpty()
+
 // Production cutover switches (set STARTING_LIQUIDITY_USD=0.0 and STARTING_POOL_MB=0.0 on Render when going live)
 val STARTING_LIQUIDITY_USD: Double = System.getenv("STARTING_LIQUIDITY_USD")?.toDoubleOrNull() ?: 10_000_000_000.00
 val STARTING_POOL_MB: Double = System.getenv("STARTING_POOL_MB")?.toDoubleOrNull() ?: 1024.0
@@ -1132,6 +1136,24 @@ fun main() {
                     } else null
                 }
             }
+            basic("auth-admin") {
+                realm = "Fellowship Mother Command House"
+                validate { credentials ->
+                    if (ADMIN_PASSWORD.isBlank()) {
+                        null
+                    } else {
+                        val userOk = MessageDigest.isEqual(
+                            credentials.name.toByteArray(Charsets.UTF_8),
+                            ADMIN_USERNAME.toByteArray(Charsets.UTF_8)
+                        )
+                        val passOk = MessageDigest.isEqual(
+                            credentials.password.toByteArray(Charsets.UTF_8),
+                            ADMIN_PASSWORD.toByteArray(Charsets.UTF_8)
+                        )
+                        if (userOk && passOk) UserIdPrincipal(credentials.name) else null
+                    }
+                }
+            }
         }
 
         routing {
@@ -1651,187 +1673,199 @@ fun main() {
                 }
             }
 
-            // 7. LIVE TELEMETRY JSON ENDPOINT FOR AUTO-UPDATING COMMAND HOUSE
-            get("/api/admin/overview") {
-                val orgs = hostAccounts.values.sortedBy { it.companyName }.map { acc ->
-                    val roomCode = acc.activeRoomCode
-                    val room = roomCode?.let { activeRooms[it] }
-                    val guests = room?.participants?.count { it.role == "GUEST" } ?: 0
-                    AdminOrgOverview(
-                        companyName = acc.companyName,
-                        email = acc.email,
-                        liquidityFormatted = String.format(Locale.US, "%,.2f", acc.liquidityUsd),
-                        dataPoolMbFormatted = String.format(Locale.US, "%.2f", acc.dataPoolMb),
-                        activeRoomCode = roomCode ?: "NONE",
-                        connectedGuests = guests
+            // 7 & 8. PASSWORD-PROTECTED PRODUCER MOTHER COMMAND HOUSE & ADMIN APIS
+            authenticate("auth-admin") {
+                get("/api/admin/overview") {
+                    val orgs = hostAccounts.values.sortedBy { it.companyName }.map { acc ->
+                        val roomCode = acc.activeRoomCode
+                        val room = roomCode?.let { activeRooms[it] }
+                        val guests = room?.participants?.count { it.role == "GUEST" } ?: 0
+                        AdminOrgOverview(
+                            companyName = acc.companyName,
+                            email = acc.email,
+                            liquidityFormatted = String.format(Locale.US, "%,.2f", acc.liquidityUsd),
+                            dataPoolMbFormatted = String.format(Locale.US, "%.2f", acc.dataPoolMb),
+                            activeRoomCode = roomCode ?: "NONE",
+                            connectedGuests = guests
+                        )
+                    }
+                    call.respond(
+                        HttpStatusCode.OK,
+                        AdminOverviewResponse(
+                            autoMintEnabled = isAutoTokenMintingEnabled(),
+                            paynowEnabled = isPaynowConfigured(),
+                            dbMode = if (NeonDatabase.isConnected) "NEON POSTGRES" else "LOCAL JSON",
+                            globalTariffPerGbUsd = globalTariffPerGbUsd,
+                            connectedDevices = allConnectedDashboards.size,
+                            organizations = orgs
+                        )
                     )
                 }
-                call.respond(
-                    HttpStatusCode.OK,
-                    AdminOverviewResponse(
-                        autoMintEnabled = isAutoTokenMintingEnabled(),
-                        paynowEnabled = isPaynowConfigured(),
-                        dbMode = if (NeonDatabase.isConnected) "NEON POSTGRES" else "LOCAL JSON",
-                        globalTariffPerGbUsd = globalTariffPerGbUsd,
-                        connectedDevices = allConnectedDashboards.size,
-                        organizations = orgs
-                    )
-                )
-            }
 
-            // 8. PRODUCER MOTHER COMMAND HOUSE (AUTO-UPDATING WEB CONTROL PANEL)
-            get("/command-house") {
-                val currentPrice = String.format(Locale.US, "%.2f", globalTariffPerGbUsd)
-                val html = """
-                    <!DOCTYPE html>
-                    <html>
-                    <head>
-                        <title>FELLOWSHIP • PRODUCER MOTHER COMMAND HOUSE</title>
-                        <style>
-                            body { background: #04060A; color: #FFFFFF; font-family: Arial, sans-serif; display: flex; justify-content: center; padding: 36px 16px; margin: 0; }
-                            .card { background: #0A0F1A; border: 2px solid #00F0FF; border-radius: 24px; padding: 32px; width: 880px; max-width: 100%; box-shadow: 0 0 40px rgba(0, 240, 255, 0.2); }
-                            h1 { color: #00F0FF; font-size: 20px; letter-spacing: 4px; margin: 0 0 6px 0; }
-                            p { color: #8B9EB7; font-size: 11px; letter-spacing: 2px; margin: 0 0 22px 0; }
-                            .banner { background: #04060A; border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; padding: 14px 18px; margin-bottom: 22px; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
-                            label { display: block; font-size: 11px; color: #00F0FF; letter-spacing: 2px; margin-bottom: 8px; }
-                            .row { display: flex; gap: 12px; margin-bottom: 18px; }
-                            input { flex: 1; padding: 14px; border-radius: 12px; border: 1px solid #00F0FF; background: #04060A; color: #FFFFFF; font-size: 18px; font-weight: bold; }
-                            button { padding: 14px 22px; border-radius: 30px; border: none; background: linear-gradient(90deg, #00F0FF, #0038FF); color: #04060A; font-weight: 900; letter-spacing: 1.5px; cursor: pointer; font-size: 12px; }
-                            .mini-danger { background: transparent; border: 1px solid #FF3366; color: #FF3366; padding: 8px 12px; font-size: 10px; border-radius: 18px; cursor: pointer; }
-                            table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 12px; }
-                            th, td { text-align: left; padding: 12px 10px; border-bottom: 1px solid rgba(255,255,255,0.08); }
-                            th { color: #8B9EB7; font-size: 10px; letter-spacing: 2px; }
-                            .status { margin-top: 14px; font-size: 12px; color: #00E676; font-weight: bold; letter-spacing: 1px; }
-                        </style>
-                    </head>
-                    <body>
-                        <div class="card">
-                            <h1>MOTHER COMMAND HOUSE</h1>
-                            <p>GLOBAL PRODUCER CONTROL • AUTO-UPDATING LIVE TELEMETRY (4S)</p>
-                            <div class="banner">
-                                <div id="tokenEngineBadge">AGORA: LOADING...</div>
-                                <div id="paynowBadge">PAYNOW: LOADING...</div>
-                                <div id="dbBadge">DB: LOADING...</div>
-                                <div id="countsBadge">ORGS: 0 | DEVICES: 0</div>
+                get("/command-house") {
+                    val currentPrice = String.format(Locale.US, "%.2f", globalTariffPerGbUsd)
+                    val html = """
+                        <!DOCTYPE html>
+                        <html>
+                        <head>
+                            <title>FELLOWSHIP • PRODUCER MOTHER COMMAND HOUSE</title>
+                            <style>
+                                body { background: #04060A; color: #FFFFFF; font-family: Arial, sans-serif; display: flex; justify-content: center; padding: 36px 16px; margin: 0; }
+                                .card { background: #0A0F1A; border: 2px solid #00F0FF; border-radius: 24px; padding: 32px; width: 880px; max-width: 100%; box-shadow: 0 0 40px rgba(0, 240, 255, 0.2); }
+                                h1 { color: #00F0FF; font-size: 20px; letter-spacing: 4px; margin: 0 0 6px 0; }
+                                p { color: #8B9EB7; font-size: 11px; letter-spacing: 2px; margin: 0 0 22px 0; }
+                                .banner { background: #04060A; border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; padding: 14px 18px; margin-bottom: 22px; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+                                label { display: block; font-size: 11px; color: #00F0FF; letter-spacing: 2px; margin-bottom: 8px; }
+                                .row { display: flex; gap: 12px; margin-bottom: 18px; }
+                                input { flex: 1; padding: 14px; border-radius: 12px; border: 1px solid #00F0FF; background: #04060A; color: #FFFFFF; font-size: 18px; font-weight: bold; }
+                                button { padding: 14px 22px; border-radius: 30px; border: none; background: linear-gradient(90deg, #00F0FF, #0038FF); color: #04060A; font-weight: 900; letter-spacing: 1.5px; cursor: pointer; font-size: 12px; }
+                                .mini-danger { background: transparent; border: 1px solid #FF3366; color: #FF3366; padding: 8px 12px; font-size: 10px; border-radius: 18px; cursor: pointer; }
+                                table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 12px; }
+                                th, td { text-align: left; padding: 12px 10px; border-bottom: 1px solid rgba(255,255,255,0.08); }
+                                th { color: #8B9EB7; font-size: 10px; letter-spacing: 2px; }
+                                .status { margin-top: 14px; font-size: 12px; color: #00E676; font-weight: bold; letter-spacing: 1px; }
+                            </style>
+                        </head>
+                        <body>
+                            <div class="card">
+                                <h1>MOTHER COMMAND HOUSE</h1>
+                                <p>GLOBAL PRODUCER CONTROL • PASSWORD PROTECTED • AUTO-UPDATING (4S)</p>
+                                <div class="banner">
+                                    <div id="tokenEngineBadge">AGORA: LOADING...</div>
+                                    <div id="paynowBadge">PAYNOW: LOADING...</div>
+                                    <div id="dbBadge">DB: LOADING...</div>
+                                    <div id="countsBadge">ORGS: 0 | DEVICES: 0</div>
+                                </div>
+                                <label>GLOBAL PRICE PER 1 GB SPONSORED POOL (USD) — BROADCASTS TO ALL CHILD APPS</label>
+                                <div class="row">
+                                    <input type="number" id="tariffInput" value="$currentPrice" step="0.50" />
+                                    <button onclick="broadcastTariff()">BROADCAST GLOBALLY</button>
+                                </div>
+                                <div class="status" id="statusText">MAINFRAME ARMED • ADMIN SESSION VERIFIED</div>
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>ORGANIZATION</th>
+                                            <th>VAULT LIQUIDITY</th>
+                                            <th>DATA SHIELD</th>
+                                            <th>ACTIVE ROOM</th>
+                                            <th>GUESTS</th>
+                                            <th>ENFORCEMENT</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="orgTableBody"></tbody>
+                                </table>
                             </div>
-                            <label>GLOBAL PRICE PER 1 GB SPONSORED POOL (USD) — BROADCASTS TO ALL CHILD APPS</label>
-                            <div class="row">
-                                <input type="number" id="tariffInput" value="$currentPrice" step="0.50" />
-                                <button onclick="broadcastTariff()">BROADCAST GLOBALLY</button>
-                            </div>
-                            <div class="status" id="statusText">MAINFRAME ARMED • CLOUD PERSISTENCE ACTIVE</div>
-                            <table>
-                                <thead>
-                                    <tr>
-                                        <th>ORGANIZATION</th>
-                                        <th>VAULT LIQUIDITY</th>
-                                        <th>DATA SHIELD</th>
-                                        <th>ACTIVE ROOM</th>
-                                        <th>GUESTS</th>
-                                        <th>ENFORCEMENT</th>
-                                    </tr>
-                                </thead>
-                                <tbody id="orgTableBody"></tbody>
-                            </table>
-                        </div>
-                        <script>
-                            async function refreshOverview() {
-                                try {
-                                    const res = await fetch('/api/admin/overview');
-                                    const data = await res.json();
-                                    const badge = data.autoMintEnabled
-                                        ? '<span style="color:#00E676;font-weight:bold">AUTO-MINT (007)</span>'
-                                        : '<span style="color:#FFB300;font-weight:bold">FALLBACK TOKEN</span>';
-                                    const pnBadge = data.paynowEnabled
-                                        ? '<span style="color:#00E676;font-weight:bold">ARMED</span>'
-                                        : '<span style="color:#FFB300;font-weight:bold">ADD ENV KEYS</span>';
-                                    const dbBadge = data.dbMode === 'NEON POSTGRES'
-                                        ? '<span style="color:#00E676;font-weight:bold">NEON POSTGRES</span>'
-                                        : '<span style="color:#FFB300;font-weight:bold">LOCAL JSON</span>';
-                                    document.getElementById('tokenEngineBadge').innerHTML = 'AGORA: ' + badge;
-                                    document.getElementById('paynowBadge').innerHTML = 'PAYNOW: ' + pnBadge;
-                                    document.getElementById('dbBadge').innerHTML = 'DB: ' + dbBadge;
-                                    document.getElementById('countsBadge').innerHTML =
-                                        'ORGS: <b style="color:#00F0FF">' + data.organizations.length +
-                                        '</b>  |  DEVICES: <b style="color:#00E676">' + data.connectedDevices + '</b>';
+                            <script>
+                                async function refreshOverview() {
+                                    try {
+                                        const res = await fetch('/api/admin/overview', { credentials: 'same-origin' });
+                                        if (!res.ok) return;
+                                        const data = await res.json();
+                                        const badge = data.autoMintEnabled
+                                            ? '<span style="color:#00E676;font-weight:bold">AUTO-MINT (007)</span>'
+                                            : '<span style="color:#FFB300;font-weight:bold">FALLBACK TOKEN</span>';
+                                        const pnBadge = data.paynowEnabled
+                                            ? '<span style="color:#00E676;font-weight:bold">ARMED</span>'
+                                            : '<span style="color:#FFB300;font-weight:bold">ADD ENV KEYS</span>';
+                                        const dbBadge = data.dbMode === 'NEON POSTGRES'
+                                            ? '<span style="color:#00E676;font-weight:bold">NEON POSTGRES</span>'
+                                            : '<span style="color:#FFB300;font-weight:bold">LOCAL JSON</span>';
+                                        document.getElementById('tokenEngineBadge').innerHTML = 'AGORA: ' + badge;
+                                        document.getElementById('paynowBadge').innerHTML = 'PAYNOW: ' + pnBadge;
+                                        document.getElementById('dbBadge').innerHTML = 'DB: ' + dbBadge;
+                                        document.getElementById('countsBadge').innerHTML =
+                                            'ORGS: <b style="color:#00F0FF">' + data.organizations.length +
+                                            '</b>  |  DEVICES: <b style="color:#00E676">' + data.connectedDevices + '</b>';
 
-                                    let rowsHtml = '';
-                                    for (const org of data.organizations) {
-                                        rowsHtml += '<tr>' +
-                                            '<td><b>' + org.companyName + '</b><br/><small style="color:#8B9EB7">' + org.email + '</small></td>' +
-                                            '<td>$' + org.liquidityFormatted + '</td>' +
-                                            '<td style="color:#00E676;font-weight:bold">' + org.dataPoolMbFormatted + ' MB</td>' +
-                                            '<td style="color:#00F0FF;font-weight:bold">' + org.activeRoomCode + '</td>' +
-                                            '<td style="color:#FFFFFF;font-weight:bold">' + org.connectedGuests + '</td>' +
-                                            '<td><button class="mini-danger" onclick="drainOrg(\'' + org.email + '\')">TEST 0 MB CUTOFF</button></td>' +
-                                            '</tr>';
+                                        let rowsHtml = '';
+                                        for (const org of data.organizations) {
+                                            rowsHtml += '<tr>' +
+                                                '<td><b>' + org.companyName + '</b><br/><small style="color:#8B9EB7">' + org.email + '</small></td>' +
+                                                '<td>$' + org.liquidityFormatted + '</td>' +
+                                                '<td style="color:#00E676;font-weight:bold">' + org.dataPoolMbFormatted + ' MB</td>' +
+                                                '<td style="color:#00F0FF;font-weight:bold">' + org.activeRoomCode + '</td>' +
+                                                '<td style="color:#FFFFFF;font-weight:bold">' + org.connectedGuests + '</td>' +
+                                                '<td><button class="mini-danger" onclick="drainOrg(\'' + org.email + '\')">TEST 0 MB CUTOFF</button></td>' +
+                                                '</tr>';
+                                        }
+                                        document.getElementById('orgTableBody').innerHTML = rowsHtml;
+                                    } catch (e) {}
+                                }
+
+                                async function broadcastTariff() {
+                                    const val = document.getElementById('tariffInput').value;
+                                    const res = await fetch('/api/set-tariff', {
+                                        method: 'POST',
+                                        credentials: 'same-origin',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({ pricePerGb: parseFloat(val) })
+                                    });
+                                    if (!res.ok) {
+                                        document.getElementById('statusText').innerText = 'AUTHORIZATION REQUIRED OR INVALID TARIFF';
+                                        return;
                                     }
-                                    document.getElementById('orgTableBody').innerHTML = rowsHtml;
-                                } catch (e) {}
-                            }
+                                    const data = await res.json();
+                                    document.getElementById('statusText').innerText = data.message;
+                                    refreshOverview();
+                                }
 
-                            async function broadcastTariff() {
-                                const val = document.getElementById('tariffInput').value;
-                                const res = await fetch('/api/set-tariff', {
-                                    method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ pricePerGb: parseFloat(val) })
-                                });
-                                const data = await res.json();
-                                document.getElementById('statusText').innerText = data.message;
+                                async function drainOrg(email) {
+                                    const res = await fetch('/api/test-drain', {
+                                        method: 'POST',
+                                        credentials: 'same-origin',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({ email: email })
+                                    });
+                                    if (!res.ok) {
+                                        document.getElementById('statusText').innerText = 'AUTHORIZATION REQUIRED OR REQUEST FAILED';
+                                        return;
+                                    }
+                                    const data = await res.json();
+                                    document.getElementById('statusText').innerText = data.message;
+                                    refreshOverview();
+                                }
+
                                 refreshOverview();
-                            }
-
-                            async function drainOrg(email) {
-                                const res = await fetch('/api/test-drain', {
-                                    method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ email: email })
-                                });
-                                const data = await res.json();
-                                document.getElementById('statusText').innerText = data.message;
-                                refreshOverview();
-                            }
-
-                            refreshOverview();
-                            setInterval(refreshOverview, 4000);
-                        </script>
-                    </body>
-                    </html>
-                """.trimIndent()
-                call.respondText(html, ContentType.Text.Html)
-            }
-
-            post("/api/set-tariff") {
-                val req = call.receive<TariffRequest>()
-                if (req.pricePerGb >= 0.0) {
-                    broadcastTariffToAllOrganizations(req.pricePerGb)
-                    val formatted = String.format(Locale.US, "%,.2f", req.pricePerGb)
-                    call.respond(HttpStatusCode.OK, MessageResponse("GLOBAL TARIFF BROADCASTED: $$formatted / GB TO ${allConnectedDashboards.size} DEVICES"))
-                } else {
-                    call.respond(HttpStatusCode.BadRequest, MessageResponse("INVALID TARIFF"))
+                                setInterval(refreshOverview, 4000);
+                            </script>
+                        </body>
+                        </html>
+                    """.trimIndent()
+                    call.respondText(html, ContentType.Text.Html)
                 }
-            }
 
-            post("/api/test-drain") {
-                val req = call.receive<DrainOrgRequest>()
-                val account = hostAccounts[req.email.trim().lowercase(Locale.US)]
-                if (account == null) {
-                    call.respond(HttpStatusCode.NotFound, MessageResponse("ORGANIZATION NOT FOUND"))
-                    return@post
+                post("/api/set-tariff") {
+                    val req = call.receive<TariffRequest>()
+                    if (req.pricePerGb >= 0.0) {
+                        broadcastTariffToAllOrganizations(req.pricePerGb)
+                        val formatted = String.format(Locale.US, "%,.2f", req.pricePerGb)
+                        call.respond(HttpStatusCode.OK, MessageResponse("GLOBAL TARIFF BROADCASTED: $$formatted / GB TO ${allConnectedDashboards.size} DEVICES"))
+                    } else {
+                        call.respond(HttpStatusCode.BadRequest, MessageResponse("INVALID TARIFF"))
+                    }
                 }
-                synchronized(account) {
-                    account.dataPoolMb = 0.0
-                }
-                persistAccount(account)
-                val liveRoom = account.activeRoomCode?.let { activeRooms[it] }
-                if (liveRoom != null && liveRoom.isActive) {
-                    broadcastRoomSync(liveRoom)
-                    enforceRoomCutoff(liveRoom, "HOST_DATA_SHIELD_DEPLETED")
-                    call.respond(HttpStatusCode.OK, MessageResponse("${account.companyName} DRAINED TO 0 MB • ROOM ${liveRoom.code} CUT OFF!"))
-                } else {
-                    pushStateToOrganization(account, "SHIELD DRAINED TO 0.00 MB (TEST)")
-                    call.respond(HttpStatusCode.OK, MessageResponse("${account.companyName} SHIELD DRAINED TO 0.00 MB"))
+
+                post("/api/test-drain") {
+                    val req = call.receive<DrainOrgRequest>()
+                    val account = hostAccounts[req.email.trim().lowercase(Locale.US)]
+                    if (account == null) {
+                        call.respond(HttpStatusCode.NotFound, MessageResponse("ORGANIZATION NOT FOUND"))
+                        return@post
+                    }
+                    synchronized(account) {
+                        account.dataPoolMb = 0.0
+                    }
+                    persistAccount(account)
+                    val liveRoom = account.activeRoomCode?.let { activeRooms[it] }
+                    if (liveRoom != null && liveRoom.isActive) {
+                        broadcastRoomSync(liveRoom)
+                        enforceRoomCutoff(liveRoom, "HOST_DATA_SHIELD_DEPLETED")
+                        call.respond(HttpStatusCode.OK, MessageResponse("${account.companyName} DRAINED TO 0 MB • ROOM ${liveRoom.code} CUT OFF!"))
+                    } else {
+                        pushStateToOrganization(account, "SHIELD DRAINED TO 0.00 MB (TEST)")
+                        call.respond(HttpStatusCode.OK, MessageResponse("${account.companyName} SHIELD DRAINED TO 0.00 MB"))
+                    }
                 }
             }
         }
