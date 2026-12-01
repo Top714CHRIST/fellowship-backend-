@@ -1,5 +1,7 @@
 import com.auth0.jwt.JWT
 import com.auth0.jwt.algorithms.Algorithm
+import com.zaxxer.hikari.HikariConfig
+import com.zaxxer.hikari.HikariDataSource
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import io.ktor.server.application.*
@@ -40,7 +42,7 @@ import kotlin.math.abs
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 
-// --- CLOUD, AGORA & PAYNOW CONFIGURATION (SET SECRETS IN RENDER ENVIRONMENT VARIABLES) ---
+// --- CLOUD, AGORA, PAYNOW & NEON CONFIGURATION (READ FROM RENDER ENV VARS) ---
 val PUBLIC_BASE_URL: String = (System.getenv("PUBLIC_BASE_URL") ?: "https://fellowship-backend-1-j56v.onrender.com").trimEnd('/')
 val AGORA_APP_ID: String = System.getenv("AGORA_APP_ID") ?: "4754cb0871bb457086d719ddb5aa163c"
 val AGORA_APP_CERTIFICATE: String = System.getenv("AGORA_APP_CERTIFICATE") ?: "PASTE_YOUR_32_CHAR_PRIMARY_CERTIFICATE_HERE"
@@ -48,8 +50,11 @@ const val FALLBACK_TEMP_TOKEN = "007eJxTYNhbH2AuFPL0vZagsl61elP8hZfLGVuFTKp/a22X
 
 val PAYNOW_INTEGRATION_ID: String = System.getenv("PAYNOW_INTEGRATION_ID")?.trim().orEmpty()
 val PAYNOW_INTEGRATION_KEY: String = System.getenv("PAYNOW_INTEGRATION_KEY")?.trim().orEmpty()
-// Optional: While in Paynow Test Mode, set PAYNOW_TEST_EMAIL on Render to your Paynow merchant email
 val PAYNOW_TEST_EMAIL: String = System.getenv("PAYNOW_TEST_EMAIL")?.trim().orEmpty()
+
+val DB_JDBC_URL: String = System.getenv("DB_JDBC_URL")?.trim().orEmpty()
+val DB_USER: String = System.getenv("DB_USER")?.trim().orEmpty()
+val DB_PASSWORD: String = System.getenv("DB_PASSWORD")?.trim().orEmpty()
 
 // Production cutover switches (set STARTING_LIQUIDITY_USD=0.0 and STARTING_POOL_MB=0.0 on Render when going live)
 val STARTING_LIQUIDITY_USD: Double = System.getenv("STARTING_LIQUIDITY_USD")?.toDoubleOrNull() ?: 10_000_000_000.00
@@ -64,6 +69,386 @@ fun isAutoTokenMintingEnabled(): Boolean {
 
 fun isPaynowConfigured(): Boolean {
     return PAYNOW_INTEGRATION_ID.isNotBlank() && PAYNOW_INTEGRATION_KEY.isNotBlank()
+}
+
+// --- NEON POSTGRESQL PERSISTENCE ENGINE (HIKARICP + ATOMIC SETTLEMENT) ---
+object NeonDatabase {
+    @Volatile
+    private var dataSource: HikariDataSource? = null
+
+    val isConnected: Boolean
+        get() = dataSource != null
+
+    fun init() {
+        if (DB_JDBC_URL.isBlank() || DB_USER.isBlank()) {
+            println("NEON DB: DB_JDBC_URL/DB_USER not set — running on local JSON fallback.")
+            return
+        }
+        try {
+            val config = HikariConfig().apply {
+                driverClassName = "org.postgresql.Driver"
+                jdbcUrl = DB_JDBC_URL
+                username = DB_USER
+                password = DB_PASSWORD
+                maximumPoolSize = 5
+                minimumIdle = 1
+                connectionTimeout = 20_000
+                idleTimeout = 300_000
+                maxLifetime = 600_000
+                keepaliveTime = 60_000
+            }
+            val ds = HikariDataSource(config)
+            ds.connection.use { conn ->
+                conn.createStatement().use { st ->
+                    st.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS mainframe_config (
+                            config_key TEXT PRIMARY KEY,
+                            value_double DOUBLE PRECISION NOT NULL
+                        )
+                        """.trimIndent()
+                    )
+                    st.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS host_accounts (
+                            email TEXT PRIMARY KEY,
+                            company_name TEXT NOT NULL,
+                            password TEXT NOT NULL,
+                            liquidity_usd DOUBLE PRECISION NOT NULL,
+                            data_pool_mb DOUBLE PRECISION NOT NULL,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """.trimIndent()
+                    )
+                    st.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS purchase_logs (
+                            id BIGSERIAL PRIMARY KEY,
+                            host_email TEXT NOT NULL,
+                            timestamp_str TEXT NOT NULL,
+                            gb_added DOUBLE PRECISION NOT NULL,
+                            cost_deducted_usd DOUBLE PRECISION NOT NULL,
+                            remaining_liquidity_usd DOUBLE PRECISION NOT NULL,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """.trimIndent()
+                    )
+                    st.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS paynow_transactions (
+                            reference TEXT PRIMARY KEY,
+                            host_email TEXT NOT NULL,
+                            amount_usd DOUBLE PRECISION NOT NULL,
+                            method TEXT NOT NULL,
+                            paynow_reference TEXT NOT NULL DEFAULT '',
+                            poll_url TEXT NOT NULL DEFAULT '',
+                            status TEXT NOT NULL DEFAULT 'PENDING',
+                            credited BOOLEAN NOT NULL DEFAULT FALSE,
+                            created_at TEXT NOT NULL DEFAULT ''
+                        )
+                        """.trimIndent()
+                    )
+                }
+            }
+            dataSource = ds
+            println("NEON DB: Connected and schema verified.")
+        } catch (e: Exception) {
+            System.err.println("NEON DB INIT FAILED — falling back to local JSON: ${e.message}")
+            e.printStackTrace()
+            dataSource = null
+        }
+    }
+
+    fun loadAllIntoMemory() {
+        val ds = dataSource ?: return
+        try {
+            ds.connection.use { conn ->
+                // 1. Load global tariff
+                conn.prepareStatement(
+                    "SELECT value_double FROM mainframe_config WHERE config_key = 'global_tariff_per_gb_usd'"
+                ).use { ps ->
+                    ps.executeQuery().use { rs ->
+                        if (rs.next()) {
+                            globalTariffPerGbUsd = rs.getDouble(1)
+                        }
+                    }
+                }
+
+                // 2. Load host accounts
+                conn.prepareStatement(
+                    "SELECT email, company_name, password, liquidity_usd, data_pool_mb FROM host_accounts"
+                ).use { ps ->
+                    ps.executeQuery().use { rs ->
+                        while (rs.next()) {
+                            val email = rs.getString("email")
+                            hostAccounts[email] = HostAccount(
+                                email = email,
+                                companyName = rs.getString("company_name"),
+                                password = rs.getString("password"),
+                                liquidityUsd = rs.getDouble("liquidity_usd"),
+                                dataPoolMb = rs.getDouble("data_pool_mb")
+                            )
+                        }
+                    }
+                }
+
+                // 3. Load recent purchase logs per host
+                for (acc in hostAccounts.values) {
+                    conn.prepareStatement(
+                        """
+                        SELECT timestamp_str, gb_added, cost_deducted_usd, remaining_liquidity_usd
+                        FROM purchase_logs
+                        WHERE host_email = ?
+                        ORDER BY id DESC
+                        LIMIT 25
+                        """.trimIndent()
+                    ).use { ps ->
+                        ps.setString(1, acc.email)
+                        ps.executeQuery().use { rs ->
+                            while (rs.next()) {
+                                acc.purchaseHistory.add(
+                                    ServerPurchaseLog(
+                                        timestamp = rs.getString("timestamp_str"),
+                                        gbAdded = rs.getDouble("gb_added"),
+                                        costDeductedUsd = rs.getDouble("cost_deducted_usd"),
+                                        remainingLiquidityUsd = rs.getDouble("remaining_liquidity_usd")
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 4. Load recent Paynow transactions
+                conn.prepareStatement(
+                    """
+                    SELECT reference, host_email, amount_usd, method, paynow_reference, poll_url, status, credited, created_at
+                    FROM paynow_transactions
+                    ORDER BY created_at DESC
+                    LIMIT 200
+                    """.trimIndent()
+                ).use { ps ->
+                    ps.executeQuery().use { rs ->
+                        while (rs.next()) {
+                            val tx = PaynowTransactionRecord(
+                                reference = rs.getString("reference"),
+                                hostEmail = rs.getString("host_email"),
+                                amountUsd = rs.getDouble("amount_usd"),
+                                method = rs.getString("method"),
+                                paynowReference = rs.getString("paynow_reference"),
+                                pollUrl = rs.getString("poll_url"),
+                                status = rs.getString("status"),
+                                credited = rs.getBoolean("credited"),
+                                createdAt = rs.getString("created_at")
+                            )
+                            paymentTransactions[tx.reference] = tx
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            System.err.println("NEON DB LOAD ERROR: ${e.message}")
+        }
+    }
+
+    fun saveGlobalTariff(price: Double) {
+        val ds = dataSource ?: return
+        try {
+            ds.connection.use { conn ->
+                conn.prepareStatement(
+                    """
+                    INSERT INTO mainframe_config (config_key, value_double)
+                    VALUES ('global_tariff_per_gb_usd', ?)
+                    ON CONFLICT (config_key) DO UPDATE SET value_double = EXCLUDED.value_double
+                    """.trimIndent()
+                ).use { ps ->
+                    ps.setDouble(1, price)
+                    ps.executeUpdate()
+                }
+            }
+        } catch (e: Exception) {
+            System.err.println("NEON DB TARIFF SAVE ERROR: ${e.message}")
+        }
+    }
+
+    fun upsertHostAccount(email: String, companyName: String, password: String, liquidityUsd: Double, dataPoolMb: Double) {
+        val ds = dataSource ?: return
+        try {
+            ds.connection.use { conn ->
+                conn.prepareStatement(
+                    """
+                    INSERT INTO host_accounts (email, company_name, password, liquidity_usd, data_pool_mb)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT (email) DO UPDATE SET
+                        company_name = EXCLUDED.company_name,
+                        password = EXCLUDED.password,
+                        liquidity_usd = EXCLUDED.liquidity_usd,
+                        data_pool_mb = EXCLUDED.data_pool_mb
+                    """.trimIndent()
+                ).use { ps ->
+                    ps.setString(1, email)
+                    ps.setString(2, companyName)
+                    ps.setString(3, password)
+                    ps.setDouble(4, liquidityUsd)
+                    ps.setDouble(5, dataPoolMb)
+                    ps.executeUpdate()
+                }
+            }
+        } catch (e: Exception) {
+            System.err.println("NEON DB ACCOUNT SAVE ERROR: ${e.message}")
+        }
+    }
+
+    fun insertPurchaseLog(email: String, log: ServerPurchaseLog) {
+        val ds = dataSource ?: return
+        try {
+            ds.connection.use { conn ->
+                conn.prepareStatement(
+                    """
+                    INSERT INTO purchase_logs (host_email, timestamp_str, gb_added, cost_deducted_usd, remaining_liquidity_usd)
+                    VALUES (?, ?, ?, ?, ?)
+                    """.trimIndent()
+                ).use { ps ->
+                    ps.setString(1, email)
+                    ps.setString(2, log.timestamp)
+                    ps.setDouble(3, log.gbAdded)
+                    ps.setDouble(4, log.costDeductedUsd)
+                    ps.setDouble(5, log.remainingLiquidityUsd)
+                    ps.executeUpdate()
+                }
+            }
+        } catch (e: Exception) {
+            System.err.println("NEON DB PURCHASE LOG ERROR: ${e.message}")
+        }
+    }
+
+    fun upsertPaynowTransaction(tx: PaynowTransactionRecord) {
+        val ds = dataSource ?: return
+        try {
+            ds.connection.use { conn ->
+                conn.prepareStatement(
+                    """
+                    INSERT INTO paynow_transactions (reference, host_email, amount_usd, method, paynow_reference, poll_url, status, credited, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (reference) DO UPDATE SET
+                        paynow_reference = EXCLUDED.paynow_reference,
+                        poll_url = EXCLUDED.poll_url,
+                        status = EXCLUDED.status,
+                        credited = EXCLUDED.credited
+                    """.trimIndent()
+                ).use { ps ->
+                    ps.setString(1, tx.reference)
+                    ps.setString(2, tx.hostEmail)
+                    ps.setDouble(3, tx.amountUsd)
+                    ps.setString(4, tx.method)
+                    ps.setString(5, tx.paynowReference)
+                    ps.setString(6, tx.pollUrl)
+                    ps.setString(7, tx.status)
+                    ps.setBoolean(8, tx.credited)
+                    ps.setString(9, tx.createdAt)
+                    ps.executeUpdate()
+                }
+            }
+        } catch (e: Exception) {
+            System.err.println("NEON DB PAYNOW UPSERT ERROR: ${e.message}")
+        }
+    }
+
+    fun updatePaynowStatusOnly(reference: String, paynowRef: String, status: String) {
+        val ds = dataSource ?: return
+        try {
+            ds.connection.use { conn ->
+                conn.prepareStatement(
+                    """
+                    UPDATE paynow_transactions
+                    SET status = ?,
+                        paynow_reference = CASE WHEN ? <> '' THEN ? ELSE paynow_reference END
+                    WHERE reference = ? AND credited = FALSE
+                    """.trimIndent()
+                ).use { ps ->
+                    ps.setString(1, status)
+                    ps.setString(2, paynowRef)
+                    ps.setString(3, paynowRef)
+                    ps.setString(4, reference)
+                    ps.executeUpdate()
+                }
+            }
+        } catch (e: Exception) {
+            System.err.println("NEON DB PAYNOW STATUS ERROR: ${e.message}")
+        }
+    }
+
+    /**
+     * Atomically marks a transaction credited=TRUE and adds amount_usd to host_accounts.liquidity_usd.
+     * Returns (hostEmail, creditedAmount, updatedLiquidityUsd) ONLY on the single winning call; null if already credited.
+     */
+    fun tryCreditPaynowAtomically(reference: String, paynowRef: String): Triple<String, Double, Double>? {
+        val ds = dataSource ?: return null
+        try {
+            ds.connection.use { conn ->
+                conn.autoCommit = false
+                try {
+                    var hostEmail: String? = null
+                    var amountUsd = 0.0
+                    conn.prepareStatement(
+                        """
+                        UPDATE paynow_transactions
+                        SET credited = TRUE,
+                            status = 'PAID',
+                            paynow_reference = CASE WHEN ? <> '' THEN ? ELSE paynow_reference END
+                        WHERE reference = ? AND credited = FALSE
+                        RETURNING host_email, amount_usd
+                        """.trimIndent()
+                    ).use { ps ->
+                        ps.setString(1, paynowRef)
+                        ps.setString(2, paynowRef)
+                        ps.setString(3, reference)
+                        ps.executeQuery().use { rs ->
+                            if (rs.next()) {
+                                hostEmail = rs.getString("host_email")
+                                amountUsd = rs.getDouble("amount_usd")
+                            }
+                        }
+                    }
+
+                    val targetEmail = hostEmail
+                    if (targetEmail == null) {
+                        conn.rollback()
+                        return null
+                    }
+
+                    var newLiquidity = 0.0
+                    conn.prepareStatement(
+                        """
+                        UPDATE host_accounts
+                        SET liquidity_usd = liquidity_usd + ?
+                        WHERE email = ?
+                        RETURNING liquidity_usd
+                        """.trimIndent()
+                    ).use { ps ->
+                        ps.setDouble(1, amountUsd)
+                        ps.setString(2, targetEmail)
+                        ps.executeQuery().use { rs ->
+                            if (rs.next()) {
+                                newLiquidity = rs.getDouble("liquidity_usd")
+                            }
+                        }
+                    }
+
+                    conn.commit()
+                    return Triple(targetEmail, amountUsd, newLiquidity)
+                } catch (e: Exception) {
+                    runCatching { conn.rollback() }
+                    throw e
+                } finally {
+                    runCatching { conn.autoCommit = true }
+                }
+            }
+        } catch (e: Exception) {
+            System.err.println("NEON DB ATOMIC CREDIT ERROR: ${e.message}")
+            return null
+        }
+    }
 }
 
 // --- PURE-KOTLIN PAYNOW ZIMBABWE GATEWAY (SHA-512 ORDERED HASHING) ---
@@ -289,7 +674,7 @@ object AgoraTokenGenerator {
     }
 }
 
-// --- MULTI-TENANT MOTHER MAINFRAME STATE & AUTO DISK PERSISTENCE ---
+// --- MULTI-TENANT MOTHER MAINFRAME STATE (NEON POSTGRES + JSON FALLBACK) ---
 val globalLock = Any()
 val diskLock = Any()
 val paymentLock = Any()
@@ -356,7 +741,7 @@ data class PersistedMainframeState(
     val transactions: List<PaynowTransactionRecord> = emptyList()
 )
 
-fun saveMainframeStateToDisk() {
+fun saveLocalFallbackJson() {
     synchronized(diskLock) {
         try {
             val accountsSnapshot = hostAccounts.values.map { acc ->
@@ -384,9 +769,58 @@ fun saveMainframeStateToDisk() {
     }
 }
 
-fun loadMainframeStateFromDisk() {
-    synchronized(diskLock) {
-        if (stateBackupFile.exists()) {
+suspend fun persistAccount(account: HostAccount) = withContext(Dispatchers.IO) {
+    val liq: Double
+    val pool: Double
+    synchronized(account) {
+        liq = account.liquidityUsd
+        pool = account.dataPoolMb
+    }
+    if (NeonDatabase.isConnected) {
+        NeonDatabase.upsertHostAccount(account.email, account.companyName, account.password, liq, pool)
+    } else {
+        saveLocalFallbackJson()
+    }
+}
+
+suspend fun persistAccountWithLog(account: HostAccount, log: ServerPurchaseLog) = withContext(Dispatchers.IO) {
+    val liq: Double
+    val pool: Double
+    synchronized(account) {
+        liq = account.liquidityUsd
+        pool = account.dataPoolMb
+    }
+    if (NeonDatabase.isConnected) {
+        NeonDatabase.upsertHostAccount(account.email, account.companyName, account.password, liq, pool)
+        NeonDatabase.insertPurchaseLog(account.email, log)
+    } else {
+        saveLocalFallbackJson()
+    }
+}
+
+suspend fun persistGlobalTariff(price: Double) = withContext(Dispatchers.IO) {
+    if (NeonDatabase.isConnected) {
+        NeonDatabase.saveGlobalTariff(price)
+    } else {
+        saveLocalFallbackJson()
+    }
+}
+
+suspend fun persistPaynowTransaction(tx: PaynowTransactionRecord) = withContext(Dispatchers.IO) {
+    if (NeonDatabase.isConnected) {
+        NeonDatabase.upsertPaynowTransaction(tx)
+    } else {
+        saveLocalFallbackJson()
+    }
+}
+
+fun initializeMainframeStorage() {
+    NeonDatabase.init()
+
+    if (NeonDatabase.isConnected) {
+        NeonDatabase.loadAllIntoMemory()
+    } else if (stateBackupFile.exists()) {
+        synchronized(diskLock) {
             try {
                 val raw = stateBackupFile.readText()
                 val restored = persistenceJson.decodeFromString(PersistedMainframeState.serializer(), raw)
@@ -407,17 +841,31 @@ fun loadMainframeStateFromDisk() {
             } catch (_: Exception) {
             }
         }
-        // Ensure default executive account always exists
-        hostAccounts.putIfAbsent(
-            "host@fellowship.com",
-            HostAccount(
-                email = "host@fellowship.com",
-                companyName = "FELLOWSHIP HQ",
-                password = "vault2026",
-                liquidityUsd = EXECUTIVE_STARTING_LIQUIDITY_USD,
-                dataPoolMb = STARTING_POOL_MB
-            )
+    }
+
+    // Ensure default executive account always exists in both memory and Neon
+    val defaultEmail = "host@fellowship.com"
+    if (!hostAccounts.containsKey(defaultEmail)) {
+        val defaultAcc = HostAccount(
+            email = defaultEmail,
+            companyName = "FELLOWSHIP HQ",
+            password = "vault2026",
+            liquidityUsd = EXECUTIVE_STARTING_LIQUIDITY_USD,
+            dataPoolMb = STARTING_POOL_MB
         )
+        hostAccounts[defaultEmail] = defaultAcc
+        if (NeonDatabase.isConnected) {
+            NeonDatabase.upsertHostAccount(
+                defaultAcc.email,
+                defaultAcc.companyName,
+                defaultAcc.password,
+                defaultAcc.liquidityUsd,
+                defaultAcc.dataPoolMb
+            )
+            NeonDatabase.saveGlobalTariff(globalTariffPerGbUsd)
+        } else {
+            saveLocalFallbackJson()
+        }
     }
 }
 
@@ -454,7 +902,7 @@ suspend fun broadcastTariffToAllOrganizations(newPrice: Double) {
     synchronized(globalLock) {
         globalTariffPerGbUsd = newPrice
     }
-    saveMainframeStateToDisk()
+    persistGlobalTariff(newPrice)
     val formatted = String.format(Locale.US, "%,.2f", newPrice)
     val payload = "TARIFF_UPDATE:$newPrice|MOTHER COMMAND: GLOBAL RATE SET TO $$formatted / GB"
     for (session in allConnectedDashboards) {
@@ -492,41 +940,81 @@ suspend fun applyPaynowSettlement(
     reportedStatus: String,
     reportedAmount: Double?
 ): PaynowTransactionRecord? {
-    var creditedNow = false
+    val tx = paymentTransactions[reference] ?: return null
+    val amountValid = reportedAmount == null || abs(reportedAmount - tx.amountUsd) <= 0.02
+    val shouldCredit = amountValid && PaynowGateway.isPaidStatus(reportedStatus)
+
     var creditedAccount: HostAccount? = null
     var creditedAmount = 0.0
-    var record: PaynowTransactionRecord? = null
 
-    synchronized(paymentLock) {
-        val tx = paymentTransactions[reference] ?: return null
-        if (paynowRef.isNotBlank()) tx.paynowReference = paynowRef
-        if (reportedStatus.isNotBlank()) tx.status = reportedStatus.uppercase(Locale.US)
-
-        val amountValid = reportedAmount == null || abs(reportedAmount - tx.amountUsd) <= 0.02
-        if (!tx.credited && amountValid && PaynowGateway.isPaidStatus(reportedStatus)) {
-            val acc = hostAccounts[tx.hostEmail]
-            if (acc != null) {
-                synchronized(acc) {
-                    acc.liquidityUsd += tx.amountUsd
+    if (NeonDatabase.isConnected) {
+        if (shouldCredit) {
+            val atomicResult = withContext(Dispatchers.IO) {
+                NeonDatabase.tryCreditPaynowAtomically(reference, paynowRef)
+            }
+            if (atomicResult != null) {
+                val (hostEmail, amountUsd, newLiquidity) = atomicResult
+                synchronized(paymentLock) {
+                    if (paynowRef.isNotBlank()) tx.paynowReference = paynowRef
+                    tx.status = "PAID"
+                    tx.credited = true
                 }
-                tx.credited = true
-                tx.status = "PAID"
-                creditedNow = true
-                creditedAccount = acc
-                creditedAmount = tx.amountUsd
+                val acc = hostAccounts[hostEmail]
+                if (acc != null) {
+                    synchronized(acc) {
+                        acc.liquidityUsd = newLiquidity
+                    }
+                    creditedAccount = acc
+                    creditedAmount = amountUsd
+                }
+            } else {
+                // Already credited in DB — sync in-memory flags
+                synchronized(paymentLock) {
+                    if (paynowRef.isNotBlank()) tx.paynowReference = paynowRef
+                    if (tx.credited) tx.status = "PAID"
+                }
+            }
+        } else {
+            val upperStatus = reportedStatus.ifBlank { tx.status }.uppercase(Locale.US)
+            synchronized(paymentLock) {
+                if (paynowRef.isNotBlank()) tx.paynowReference = paynowRef
+                if (!tx.credited) tx.status = upperStatus
+            }
+            withContext(Dispatchers.IO) {
+                NeonDatabase.updatePaynowStatusOnly(reference, paynowRef, upperStatus)
             }
         }
-        record = tx
+    } else {
+        var creditedNow = false
+        synchronized(paymentLock) {
+            if (paynowRef.isNotBlank()) tx.paynowReference = paynowRef
+            if (reportedStatus.isNotBlank() && !tx.credited) {
+                tx.status = reportedStatus.uppercase(Locale.US)
+            }
+            if (!tx.credited && shouldCredit) {
+                val acc = hostAccounts[tx.hostEmail]
+                if (acc != null) {
+                    synchronized(acc) {
+                        acc.liquidityUsd += tx.amountUsd
+                    }
+                    tx.credited = true
+                    tx.status = "PAID"
+                    creditedNow = true
+                    creditedAccount = acc
+                    creditedAmount = tx.amountUsd
+                }
+            }
+        }
+        withContext(Dispatchers.IO) { saveLocalFallbackJson() }
+        if (!creditedNow) creditedAccount = null
     }
 
-    saveMainframeStateToDisk()
-
-    if (creditedNow && creditedAccount != null) {
+    if (creditedAccount != null) {
         val formatted = String.format(Locale.US, "%,.2f", creditedAmount)
         pushStateToOrganization(creditedAccount!!, "PAYNOW DEPOSIT: +$$formatted CREDITED")
     }
 
-    return record
+    return tx
 }
 
 suspend fun broadcastRoomSync(room: SponsoredRoom) {
@@ -562,8 +1050,8 @@ suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String) {
                 account.activeRoomCode = null
             }
         }
+        persistAccount(account)
     }
-    saveMainframeStateToDisk()
     for (p in room.participants) {
         try {
             p.session.send(Frame.Text("CUTOFF:$reason"))
@@ -598,7 +1086,7 @@ suspend fun processReportedDataUsage(room: SponsoredRoom, deltaMb: Double) {
         val now = System.currentTimeMillis()
         if (now - lastUsageDiskSaveMs > 10_000L) {
             lastUsageDiskSaveMs = now
-            saveMainframeStateToDisk()
+            persistAccount(account)
         }
         broadcastRoomSync(room)
         pushStateToOrganization(
@@ -609,7 +1097,7 @@ suspend fun processReportedDataUsage(room: SponsoredRoom, deltaMb: Double) {
 }
 
 fun main() {
-    loadMainframeStateFromDisk()
+    initializeMainframeStorage()
 
     val port = System.getenv("PORT")?.toIntOrNull() ?: 8080
     val jwtSecret = System.getenv("JWT_SECRET") ?: "fellowship-trillion-dollar-secret-key-2026"
@@ -668,14 +1156,15 @@ fun main() {
                     return@post
                 }
 
-                hostAccounts[email] = HostAccount(
+                val newAcc = HostAccount(
                     email = email,
                     companyName = company,
                     password = password,
                     liquidityUsd = STARTING_LIQUIDITY_USD,
                     dataPoolMb = STARTING_POOL_MB
                 )
-                saveMainframeStateToDisk()
+                hostAccounts[email] = newAcc
+                persistAccount(newAcc)
                 call.respond(HttpStatusCode.OK, MessageResponse("ORGANIZATION REGISTERED: $company"))
             }
 
@@ -719,7 +1208,7 @@ fun main() {
 
                 post("/api/host/topup") {
                     val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
-                    var succeeded = false
+                    var newLog: ServerPurchaseLog? = null
                     var rateUsed = 0.0
                     synchronized(account) {
                         rateUsed = globalTariffPerGbUsd
@@ -727,21 +1216,20 @@ fun main() {
                             account.liquidityUsd -= rateUsed
                             account.dataPoolMb += 1024.0
                             val now = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-                            account.purchaseHistory.add(
-                                0,
-                                ServerPurchaseLog(
-                                    timestamp = now,
-                                    gbAdded = 1.0,
-                                    costDeductedUsd = rateUsed,
-                                    remainingLiquidityUsd = account.liquidityUsd
-                                )
+                            val log = ServerPurchaseLog(
+                                timestamp = now,
+                                gbAdded = 1.0,
+                                costDeductedUsd = rateUsed,
+                                remainingLiquidityUsd = account.liquidityUsd
                             )
-                            succeeded = true
+                            account.purchaseHistory.add(0, log)
+                            newLog = log
                         }
                     }
 
-                    if (succeeded) {
-                        saveMainframeStateToDisk()
+                    val confirmedLog = newLog
+                    if (confirmedLog != null) {
+                        persistAccountWithLog(account, confirmedLog)
                         val rateStr = String.format(Locale.US, "%,.2f", rateUsed)
                         pushStateToOrganization(account, "POOL TOP-UP: +1.00 GB (-$$rateStr)")
                         account.activeRoomCode?.let { code ->
@@ -823,7 +1311,7 @@ fun main() {
                         val instructions = resMap["instructions"].orEmpty()
                         val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
 
-                        paymentTransactions[reference] = PaynowTransactionRecord(
+                        val txRecord = PaynowTransactionRecord(
                             reference = reference,
                             hostEmail = account.email,
                             amountUsd = req.amountUsd,
@@ -833,7 +1321,8 @@ fun main() {
                             credited = false,
                             createdAt = now
                         )
-                        saveMainframeStateToDisk()
+                        paymentTransactions[reference] = txRecord
+                        persistPaynowTransaction(txRecord)
 
                         call.respond(
                             HttpStatusCode.OK,
@@ -861,7 +1350,7 @@ fun main() {
                     }
                 }
 
-                // PILLAR 4: MANUAL / AUTO POLL FALLBACK (CREDITS SAFELY IF CALLBACK MISSED COLD START)
+                // PILLAR 4: MANUAL / AUTO POLL FALLBACK (CREDITS ATOMICALLY IF CALLBACK MISSED COLD START)
                 get("/api/payments/paynow/status/{reference}") {
                     val account = call.currentHost() ?: return@get call.respond(HttpStatusCode.Unauthorized)
                     val ref = call.parameters["reference"].orEmpty()
@@ -1155,8 +1644,6 @@ fun main() {
                     }
                 } catch (_: Exception) {
                 } finally {
-                    // Room stays alive across brief screen locks or network hiccups;
-                    // explicit termination happens only via /api/rooms/close or 0 MB depletion.
                     room.participants.remove(participant)
                     if (room.isActive) {
                         broadcastRoomSync(room)
@@ -1184,6 +1671,7 @@ fun main() {
                     AdminOverviewResponse(
                         autoMintEnabled = isAutoTokenMintingEnabled(),
                         paynowEnabled = isPaynowConfigured(),
+                        dbMode = if (NeonDatabase.isConnected) "NEON POSTGRES" else "LOCAL JSON",
                         globalTariffPerGbUsd = globalTariffPerGbUsd,
                         connectedDevices = allConnectedDashboards.size,
                         organizations = orgs
@@ -1201,7 +1689,7 @@ fun main() {
                         <title>FELLOWSHIP • PRODUCER MOTHER COMMAND HOUSE</title>
                         <style>
                             body { background: #04060A; color: #FFFFFF; font-family: Arial, sans-serif; display: flex; justify-content: center; padding: 36px 16px; margin: 0; }
-                            .card { background: #0A0F1A; border: 2px solid #00F0FF; border-radius: 24px; padding: 32px; width: 860px; max-width: 100%; box-shadow: 0 0 40px rgba(0, 240, 255, 0.2); }
+                            .card { background: #0A0F1A; border: 2px solid #00F0FF; border-radius: 24px; padding: 32px; width: 880px; max-width: 100%; box-shadow: 0 0 40px rgba(0, 240, 255, 0.2); }
                             h1 { color: #00F0FF; font-size: 20px; letter-spacing: 4px; margin: 0 0 6px 0; }
                             p { color: #8B9EB7; font-size: 11px; letter-spacing: 2px; margin: 0 0 22px 0; }
                             .banner { background: #04060A; border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; padding: 14px 18px; margin-bottom: 22px; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
@@ -1223,14 +1711,15 @@ fun main() {
                             <div class="banner">
                                 <div id="tokenEngineBadge">AGORA: LOADING...</div>
                                 <div id="paynowBadge">PAYNOW: LOADING...</div>
-                                <div id="countsBadge">ORGS: 0 | LIVE DEVICES: 0</div>
+                                <div id="dbBadge">DB: LOADING...</div>
+                                <div id="countsBadge">ORGS: 0 | DEVICES: 0</div>
                             </div>
                             <label>GLOBAL PRICE PER 1 GB SPONSORED POOL (USD) — BROADCASTS TO ALL CHILD APPS</label>
                             <div class="row">
                                 <input type="number" id="tariffInput" value="$currentPrice" step="0.50" />
                                 <button onclick="broadcastTariff()">BROADCAST GLOBALLY</button>
                             </div>
-                            <div class="status" id="statusText">MAINFRAME ARMED • AUTO-PERSISTENCE ACTIVE</div>
+                            <div class="status" id="statusText">MAINFRAME ARMED • CLOUD PERSISTENCE ACTIVE</div>
                             <table>
                                 <thead>
                                     <tr>
@@ -1256,8 +1745,12 @@ fun main() {
                                     const pnBadge = data.paynowEnabled
                                         ? '<span style="color:#00E676;font-weight:bold">ARMED</span>'
                                         : '<span style="color:#FFB300;font-weight:bold">ADD ENV KEYS</span>';
+                                    const dbBadge = data.dbMode === 'NEON POSTGRES'
+                                        ? '<span style="color:#00E676;font-weight:bold">NEON POSTGRES</span>'
+                                        : '<span style="color:#FFB300;font-weight:bold">LOCAL JSON</span>';
                                     document.getElementById('tokenEngineBadge').innerHTML = 'AGORA: ' + badge;
                                     document.getElementById('paynowBadge').innerHTML = 'PAYNOW: ' + pnBadge;
+                                    document.getElementById('dbBadge').innerHTML = 'DB: ' + dbBadge;
                                     document.getElementById('countsBadge').innerHTML =
                                         'ORGS: <b style="color:#00F0FF">' + data.organizations.length +
                                         '</b>  |  DEVICES: <b style="color:#00E676">' + data.connectedDevices + '</b>';
@@ -1330,7 +1823,7 @@ fun main() {
                 synchronized(account) {
                     account.dataPoolMb = 0.0
                 }
-                saveMainframeStateToDisk()
+                persistAccount(account)
                 val liveRoom = account.activeRoomCode?.let { activeRooms[it] }
                 if (liveRoom != null && liveRoom.isActive) {
                     broadcastRoomSync(liveRoom)
@@ -1428,6 +1921,7 @@ data class AdminOrgOverview(
 data class AdminOverviewResponse(
     val autoMintEnabled: Boolean,
     val paynowEnabled: Boolean,
+    val dbMode: String,
     val globalTariffPerGbUsd: Double,
     val connectedDevices: Int,
     val organizations: List<AdminOrgOverview>
