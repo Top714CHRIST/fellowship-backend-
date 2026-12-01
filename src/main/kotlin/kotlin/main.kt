@@ -13,13 +13,20 @@ import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import io.ktor.server.websocket.*
 import io.ktor.websocket.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.*
@@ -29,17 +36,163 @@ import java.util.concurrent.CopyOnWriteArraySet
 import java.util.zip.Deflater
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import kotlin.math.abs
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 
-// --- AGORA & CLOUD CONFIGURATION (PASTE YOUR 32-CHAR PRIMARY CERTIFICATE BELOW) ---
+// --- CLOUD, AGORA & PAYNOW CONFIGURATION (SET SECRETS IN RENDER ENVIRONMENT VARIABLES) ---
+val PUBLIC_BASE_URL: String = (System.getenv("PUBLIC_BASE_URL") ?: "https://fellowship-backend-1-j56v.onrender.com").trimEnd('/')
 val AGORA_APP_ID: String = System.getenv("AGORA_APP_ID") ?: "4754cb0871bb457086d719ddb5aa163c"
 val AGORA_APP_CERTIFICATE: String = System.getenv("AGORA_APP_CERTIFICATE") ?: "PASTE_YOUR_32_CHAR_PRIMARY_CERTIFICATE_HERE"
 const val FALLBACK_TEMP_TOKEN = "007eJxTYNhbH2AuFPL0vZagsl61elP8hZfLGVuFTKp/a22X+2jycK8Cg4m5qUlykoGFuWFSkompuYGFWYq5oWVKSpJpYqKhmXHyIVHW7IZARgah/mQWRgYIBPF5GYJdnUP8g+IdfQI8HBUYGAC95x74"
 
+val PAYNOW_INTEGRATION_ID: String = System.getenv("PAYNOW_INTEGRATION_ID")?.trim().orEmpty()
+val PAYNOW_INTEGRATION_KEY: String = System.getenv("PAYNOW_INTEGRATION_KEY")?.trim().orEmpty()
+// Optional: While in Paynow Test Mode, set PAYNOW_TEST_EMAIL on Render to your Paynow merchant email
+val PAYNOW_TEST_EMAIL: String = System.getenv("PAYNOW_TEST_EMAIL")?.trim().orEmpty()
+
+// Production cutover switches (set STARTING_LIQUIDITY_USD=0.0 and STARTING_POOL_MB=0.0 on Render when going live)
+val STARTING_LIQUIDITY_USD: Double = System.getenv("STARTING_LIQUIDITY_USD")?.toDoubleOrNull() ?: 10_000_000_000.00
+val STARTING_POOL_MB: Double = System.getenv("STARTING_POOL_MB")?.toDoubleOrNull() ?: 1024.0
+val EXECUTIVE_STARTING_LIQUIDITY_USD: Double = System.getenv("EXECUTIVE_STARTING_LIQUIDITY_USD")?.toDoubleOrNull() ?: 1_000_000_000_000.00
+val DEFAULT_TARIFF_PER_GB_USD: Double = System.getenv("DEFAULT_TARIFF_PER_GB_USD")?.toDoubleOrNull() ?: 1_000_000.00
+
 fun isAutoTokenMintingEnabled(): Boolean {
     return AGORA_APP_CERTIFICATE.length == 32 &&
             AGORA_APP_CERTIFICATE.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }
+}
+
+fun isPaynowConfigured(): Boolean {
+    return PAYNOW_INTEGRATION_ID.isNotBlank() && PAYNOW_INTEGRATION_KEY.isNotBlank()
+}
+
+// --- PURE-KOTLIN PAYNOW ZIMBABWE GATEWAY (SHA-512 ORDERED HASHING) ---
+object PaynowGateway {
+    private const val WEB_INIT_URL = "https://www.paynow.co.zw/interface/initiatetransaction"
+    private const val EXPRESS_INIT_URL = "https://www.paynow.co.zw/interface/remotetransaction"
+
+    private fun sha512UpperHex(input: String): String {
+        val bytes = MessageDigest.getInstance("SHA-512").digest(input.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02X".format(it) }
+    }
+
+    fun generateHash(fieldsInOrder: List<Pair<String, String>>, integrationKey: String): String {
+        val sb = StringBuilder()
+        for ((k, v) in fieldsInOrder) {
+            if (!k.equals("hash", ignoreCase = true)) {
+                sb.append(v)
+            }
+        }
+        sb.append(integrationKey)
+        return sha512UpperHex(sb.toString())
+    }
+
+    fun parseFormUrlEncodedOrdered(raw: String): List<Pair<String, String>> {
+        if (raw.isBlank()) return emptyList()
+        return raw.trim().split("&").mapNotNull { pair ->
+            val idx = pair.indexOf('=')
+            if (idx <= 0) {
+                null
+            } else {
+                val key = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
+                val value = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
+                key to value
+            }
+        }
+    }
+
+    fun verifyHash(parsedFields: List<Pair<String, String>>, integrationKey: String): Boolean {
+        val received = parsedFields.firstOrNull { it.first.equals("hash", ignoreCase = true) }?.second.orEmpty()
+        if (received.isBlank()) return false
+        val expected = generateHash(parsedFields, integrationKey)
+        return received.equals(expected, ignoreCase = true)
+    }
+
+    fun isPaidStatus(status: String): Boolean {
+        val norm = status.trim().lowercase(Locale.US)
+        return norm == "paid" || norm == "awaiting delivery" || norm == "delivered"
+    }
+
+    suspend fun initiate(
+        reference: String,
+        amountUsd: Double,
+        authEmail: String,
+        method: String,
+        phone: String,
+        companyName: String
+    ): Pair<Boolean, Map<String, String>> = withContext(Dispatchers.IO) {
+        val amountFormatted = String.format(Locale.US, "%.2f", amountUsd)
+        val cleanMethod = method.trim().lowercase(Locale.US)
+        val isExpress = cleanMethod == "ecocash" || cleanMethod == "onemoney"
+        val endpoint = if (isExpress) EXPRESS_INIT_URL else WEB_INIT_URL
+
+        val fields = mutableListOf(
+            "id" to PAYNOW_INTEGRATION_ID,
+            "reference" to reference,
+            "amount" to amountFormatted,
+            "additionalinfo" to "Fellowship Liquidity Top-Up ($companyName)",
+            "returnurl" to "$PUBLIC_BASE_URL/payment-return?ref=${URLEncoder.encode(reference, "UTF-8")}",
+            "resulturl" to "$PUBLIC_BASE_URL/api/payments/paynow/callback",
+            "authemail" to authEmail,
+            "status" to "Message"
+        )
+        if (isExpress) {
+            fields.add("phone" to phone.trim())
+            fields.add("method" to cleanMethod)
+        }
+
+        val hash = generateHash(fields, PAYNOW_INTEGRATION_KEY)
+        fields.add("hash" to hash)
+
+        val encodedBody = fields.joinToString("&") { (k, v) ->
+            "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+        }
+
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 25_000
+            readTimeout = 25_000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+        }
+        conn.outputStream.use { it.write(encodedBody.toByteArray(Charsets.UTF_8)) }
+
+        val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+        val responseText = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        conn.disconnect()
+
+        val parsed = parseFormUrlEncodedOrdered(responseText)
+        val map = parsed.associate { it.first.lowercase(Locale.US) to it.second }
+        val status = map["status"].orEmpty()
+
+        if (!status.equals("Ok", ignoreCase = true)) {
+            return@withContext false to mapOf(
+                "error" to (map["error"]?.ifBlank { null } ?: "Paynow rejected transaction ($status)")
+            )
+        }
+        if (!verifyHash(parsed, PAYNOW_INTEGRATION_KEY)) {
+            return@withContext false to mapOf("error" to "Paynow response hash verification failed.")
+        }
+        true to map
+    }
+
+    suspend fun poll(pollUrl: String): Pair<Boolean, Map<String, String>> = withContext(Dispatchers.IO) {
+        val conn = (URL(pollUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 25_000
+            readTimeout = 25_000
+        }
+        val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+        val responseText = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        conn.disconnect()
+
+        val parsed = parseFormUrlEncodedOrdered(responseText)
+        val map = parsed.associate { it.first.lowercase(Locale.US) to it.second }
+        if (!verifyHash(parsed, PAYNOW_INTEGRATION_KEY)) {
+            return@withContext false to mapOf("error" to "Paynow poll hash mismatch.")
+        }
+        true to map
+    }
 }
 
 // --- PURE-KOTLIN AGORA ACCESSTOKEN2 (VERSION 007) GENERATOR ---
@@ -139,29 +292,44 @@ object AgoraTokenGenerator {
 // --- MULTI-TENANT MOTHER MAINFRAME STATE & AUTO DISK PERSISTENCE ---
 val globalLock = Any()
 val diskLock = Any()
+val paymentLock = Any()
 val persistenceJson = Json {
     prettyPrint = true
     ignoreUnknownKeys = true
 }
 val stateBackupFile = File("fellowship_state.json")
 
-@Volatile var globalTariffPerGbUsd: Double = 1_000_000.00
+@Volatile var globalTariffPerGbUsd: Double = DEFAULT_TARIFF_PER_GB_USD
 @Volatile var lastUsageDiskSaveMs: Long = 0L
 
 class HostAccount(
     val email: String,
     val companyName: String,
     val password: String,
-    @Volatile var liquidityUsd: Double = 1_000_000_000_000.00,
-    @Volatile var dataPoolMb: Double = 1024.0,
+    @Volatile var liquidityUsd: Double = EXECUTIVE_STARTING_LIQUIDITY_USD,
+    @Volatile var dataPoolMb: Double = STARTING_POOL_MB,
     @Volatile var activeRoomCode: String? = null,
     val purchaseHistory: CopyOnWriteArrayList<ServerPurchaseLog> = CopyOnWriteArrayList(),
     val dashboardSessions: CopyOnWriteArraySet<DefaultWebSocketServerSession> = CopyOnWriteArraySet()
 )
 
+@Serializable
+data class PaynowTransactionRecord(
+    val reference: String,
+    val hostEmail: String,
+    val amountUsd: Double,
+    val method: String,
+    var paynowReference: String = "",
+    var pollUrl: String = "",
+    var status: String = "PENDING",
+    var credited: Boolean = false,
+    val createdAt: String = ""
+)
+
 val hostAccounts = ConcurrentHashMap<String, HostAccount>()
 val allConnectedDashboards = CopyOnWriteArraySet<DefaultWebSocketServerSession>()
 val activeRooms = ConcurrentHashMap<String, SponsoredRoom>()
+val paymentTransactions = ConcurrentHashMap<String, PaynowTransactionRecord>()
 
 @Serializable
 data class ServerPurchaseLog(
@@ -184,7 +352,8 @@ data class PersistedHostAccount(
 @Serializable
 data class PersistedMainframeState(
     val globalTariffPerGbUsd: Double,
-    val accounts: List<PersistedHostAccount>
+    val accounts: List<PersistedHostAccount>,
+    val transactions: List<PaynowTransactionRecord> = emptyList()
 )
 
 fun saveMainframeStateToDisk() {
@@ -202,9 +371,11 @@ fun saveMainframeStateToDisk() {
                     )
                 }
             }
+            val txSnapshot = paymentTransactions.values.toList().takeLast(200)
             val payload = PersistedMainframeState(
                 globalTariffPerGbUsd = globalTariffPerGbUsd,
-                accounts = accountsSnapshot
+                accounts = accountsSnapshot,
+                transactions = txSnapshot
             )
             val serialized = persistenceJson.encodeToString(PersistedMainframeState.serializer(), payload)
             stateBackupFile.writeText(serialized)
@@ -230,6 +401,9 @@ fun loadMainframeStateFromDisk() {
                         purchaseHistory = CopyOnWriteArrayList(saved.purchaseHistory)
                     )
                 }
+                restored.transactions.forEach { tx ->
+                    paymentTransactions[tx.reference] = tx
+                }
             } catch (_: Exception) {
             }
         }
@@ -239,7 +413,9 @@ fun loadMainframeStateFromDisk() {
             HostAccount(
                 email = "host@fellowship.com",
                 companyName = "FELLOWSHIP HQ",
-                password = "vault2026"
+                password = "vault2026",
+                liquidityUsd = EXECUTIVE_STARTING_LIQUIDITY_USD,
+                dataPoolMb = STARTING_POOL_MB
             )
         )
     }
@@ -308,6 +484,49 @@ suspend fun pushStateToOrganization(account: HostAccount, note: String) {
             allConnectedDashboards.remove(session)
         }
     }
+}
+
+suspend fun applyPaynowSettlement(
+    reference: String,
+    paynowRef: String,
+    reportedStatus: String,
+    reportedAmount: Double?
+): PaynowTransactionRecord? {
+    var creditedNow = false
+    var creditedAccount: HostAccount? = null
+    var creditedAmount = 0.0
+    var record: PaynowTransactionRecord? = null
+
+    synchronized(paymentLock) {
+        val tx = paymentTransactions[reference] ?: return null
+        if (paynowRef.isNotBlank()) tx.paynowReference = paynowRef
+        if (reportedStatus.isNotBlank()) tx.status = reportedStatus.uppercase(Locale.US)
+
+        val amountValid = reportedAmount == null || abs(reportedAmount - tx.amountUsd) <= 0.02
+        if (!tx.credited && amountValid && PaynowGateway.isPaidStatus(reportedStatus)) {
+            val acc = hostAccounts[tx.hostEmail]
+            if (acc != null) {
+                synchronized(acc) {
+                    acc.liquidityUsd += tx.amountUsd
+                }
+                tx.credited = true
+                tx.status = "PAID"
+                creditedNow = true
+                creditedAccount = acc
+                creditedAmount = tx.amountUsd
+            }
+        }
+        record = tx
+    }
+
+    saveMainframeStateToDisk()
+
+    if (creditedNow && creditedAccount != null) {
+        val formatted = String.format(Locale.US, "%,.2f", creditedAmount)
+        pushStateToOrganization(creditedAccount!!, "PAYNOW DEPOSIT: +$$formatted CREDITED")
+    }
+
+    return record
 }
 
 suspend fun broadcastRoomSync(room: SponsoredRoom) {
@@ -453,8 +672,8 @@ fun main() {
                     email = email,
                     companyName = company,
                     password = password,
-                    liquidityUsd = 10_000_000_000.00,
-                    dataPoolMb = 1024.0
+                    liquidityUsd = STARTING_LIQUIDITY_USD,
+                    dataPoolMb = STARTING_POOL_MB
                 )
                 saveMainframeStateToDisk()
                 call.respond(HttpStatusCode.OK, MessageResponse("ORGANIZATION REGISTERED: $company"))
@@ -537,6 +756,155 @@ fun main() {
                     }
                 }
 
+                // PILLAR 4: INITIATE PAYNOW DEPOSIT (WEB CHECKOUT OR ECOCASH / ONEMONEY EXPRESS)
+                post("/api/payments/paynow/initiate") {
+                    val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
+                    if (!isPaynowConfigured()) {
+                        call.respond(
+                            HttpStatusCode.ServiceUnavailable,
+                            PaynowInitiateResponse(
+                                success = false,
+                                message = "PAYNOW GATEWAY NOT CONFIGURED ON SERVER YET."
+                            )
+                        )
+                        return@post
+                    }
+
+                    val req = call.receive<PaynowInitiateRequest>()
+                    if (req.amountUsd < 1.0 || req.amountUsd > 100_000.0) {
+                        call.respond(
+                            HttpStatusCode.BadRequest,
+                            PaynowInitiateResponse(
+                                success = false,
+                                message = "ENTER AN AMOUNT BETWEEN $1.00 AND $100,000.00 USD."
+                            )
+                        )
+                        return@post
+                    }
+
+                    val method = req.method.trim().lowercase(Locale.US).ifBlank { "web" }
+                    val cleanPhone = req.phone.trim()
+                    if ((method == "ecocash" || method == "onemoney") && cleanPhone.length < 9) {
+                        call.respond(
+                            HttpStatusCode.BadRequest,
+                            PaynowInitiateResponse(
+                                success = false,
+                                message = "VALID MOBILE NUMBER REQUIRED (E.G. 0771234567)."
+                            )
+                        )
+                        return@post
+                    }
+
+                    val reference = "FLW-${System.currentTimeMillis()}-${Random.nextInt(1000, 9999)}"
+                    val authEmail = PAYNOW_TEST_EMAIL.ifBlank { account.email }
+
+                    try {
+                        val (ok, resMap) = PaynowGateway.initiate(
+                            reference = reference,
+                            amountUsd = req.amountUsd,
+                            authEmail = authEmail,
+                            method = method,
+                            phone = cleanPhone,
+                            companyName = account.companyName
+                        )
+                        if (!ok) {
+                            call.respond(
+                                HttpStatusCode.BadGateway,
+                                PaynowInitiateResponse(
+                                    success = false,
+                                    message = resMap["error"] ?: "PAYNOW INITIALIZATION FAILED."
+                                )
+                            )
+                            return@post
+                        }
+
+                        val browserUrl = resMap["browserurl"].orEmpty()
+                        val pollUrl = resMap["pollurl"].orEmpty()
+                        val instructions = resMap["instructions"].orEmpty()
+                        val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+
+                        paymentTransactions[reference] = PaynowTransactionRecord(
+                            reference = reference,
+                            hostEmail = account.email,
+                            amountUsd = req.amountUsd,
+                            method = method.uppercase(Locale.US),
+                            pollUrl = pollUrl,
+                            status = "PENDING",
+                            credited = false,
+                            createdAt = now
+                        )
+                        saveMainframeStateToDisk()
+
+                        call.respond(
+                            HttpStatusCode.OK,
+                            PaynowInitiateResponse(
+                                success = true,
+                                reference = reference,
+                                redirectUrl = browserUrl,
+                                pollUrl = pollUrl,
+                                instructions = instructions,
+                                message = if (browserUrl.isNotBlank()) {
+                                    "PAYNOW CHECKOUT READY"
+                                } else {
+                                    "CHECK YOUR PHONE FOR MOBILE MONEY PIN PROMPT"
+                                }
+                            )
+                        )
+                    } catch (e: Exception) {
+                        call.respond(
+                            HttpStatusCode.BadGateway,
+                            PaynowInitiateResponse(
+                                success = false,
+                                message = "PAYNOW CONNECTION ERROR: ${e.message}"
+                            )
+                        )
+                    }
+                }
+
+                // PILLAR 4: MANUAL / AUTO POLL FALLBACK (CREDITS SAFELY IF CALLBACK MISSED COLD START)
+                get("/api/payments/paynow/status/{reference}") {
+                    val account = call.currentHost() ?: return@get call.respond(HttpStatusCode.Unauthorized)
+                    val ref = call.parameters["reference"].orEmpty()
+                    val existing = paymentTransactions[ref]
+
+                    if (existing == null || existing.hostEmail != account.email) {
+                        call.respond(HttpStatusCode.NotFound, MessageResponse("TRANSACTION NOT FOUND"))
+                        return@get
+                    }
+
+                    if (!existing.credited && existing.pollUrl.isNotBlank() && isPaynowConfigured()) {
+                        runCatching {
+                            val (ok, pollMap) = PaynowGateway.poll(existing.pollUrl)
+                            if (ok) {
+                                applyPaynowSettlement(
+                                    reference = ref,
+                                    paynowRef = pollMap["paynowreference"].orEmpty(),
+                                    reportedStatus = pollMap["status"].orEmpty(),
+                                    reportedAmount = pollMap["amount"]?.toDoubleOrNull()
+                                )
+                            }
+                        }
+                    }
+
+                    val updated = paymentTransactions[ref] ?: existing
+                    val currentLiq = synchronized(account) { account.liquidityUsd }
+                    call.respond(
+                        HttpStatusCode.OK,
+                        PaynowStatusResponse(
+                            reference = updated.reference,
+                            status = updated.status,
+                            credited = updated.credited,
+                            amountUsd = updated.amountUsd,
+                            liquidityUsd = currentLiq,
+                            message = if (updated.credited) {
+                                "DEPOSIT CONFIRMED • +$${String.format(Locale.US, "%,.2f", updated.amountUsd)} CREDITED"
+                            } else {
+                                "PAYMENT STATUS: ${updated.status}"
+                            }
+                        )
+                    )
+                }
+
                 post("/api/rooms/create") {
                     val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
                     val poolAvailable = synchronized(account) { account.dataPoolMb }
@@ -606,6 +974,65 @@ fun main() {
                     }
                     call.respond(HttpStatusCode.OK, MessageResponse("ROOM CLOSED"))
                 }
+            }
+
+            // PILLAR 4: PUBLIC PAYNOW SERVER-TO-SERVER RESULT CALLBACK (SHA-512 VERIFIED)
+            post("/api/payments/paynow/callback") {
+                if (!isPaynowConfigured()) {
+                    call.respond(HttpStatusCode.ServiceUnavailable, "Paynow not configured")
+                    return@post
+                }
+                val rawBody = call.receiveText()
+                val parsed = PaynowGateway.parseFormUrlEncodedOrdered(rawBody)
+                if (!PaynowGateway.verifyHash(parsed, PAYNOW_INTEGRATION_KEY)) {
+                    call.respond(HttpStatusCode.BadRequest, "INVALID HASH")
+                    return@post
+                }
+
+                val map = parsed.associate { it.first.lowercase(Locale.US) to it.second }
+                val reference = map["reference"].orEmpty()
+                val paynowRef = map["paynowreference"].orEmpty()
+                val status = map["status"].orEmpty()
+                val amount = map["amount"]?.toDoubleOrNull()
+
+                if (reference.isNotBlank()) {
+                    applyPaynowSettlement(
+                        reference = reference,
+                        paynowRef = paynowRef,
+                        reportedStatus = status,
+                        reportedAmount = amount
+                    )
+                }
+                call.respond(HttpStatusCode.OK, "OK")
+            }
+
+            // PILLAR 4: PUBLIC PAYNOW BROWSER RETURN PAGE
+            get("/payment-return") {
+                val ref = call.request.queryParameters["ref"].orEmpty()
+                val html = """
+                    <!DOCTYPE html>
+                    <html>
+                    <head>
+                        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+                        <title>FELLOWSHIP • PAYMENT SUBMITTED</title>
+                        <style>
+                            body { background: #04060A; color: #FFFFFF; font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 20px; }
+                            .card { background: #0A0F1A; border: 2px solid #00E676; border-radius: 24px; padding: 32px; max-width: 420px; text-align: center; box-shadow: 0 0 40px rgba(0, 230, 118, 0.2); }
+                            h1 { color: #00E676; font-size: 18px; letter-spacing: 3px; margin-bottom: 10px; }
+                            p { color: #8B9EB7; font-size: 13px; line-height: 1.5; }
+                            .ref { color: #00F0FF; font-weight: bold; font-size: 12px; letter-spacing: 1px; margin: 16px 0; }
+                        </style>
+                    </head>
+                    <body>
+                        <div class="card">
+                            <h1>PAYMENT SUBMITTED</h1>
+                            <div class="ref">REF: $ref</div>
+                            <p>Return to the <b>Fellowship</b> app now. Your Vault Liquidity will credit automatically once Paynow confirms settlement.</p>
+                        </div>
+                    </body>
+                    </html>
+                """.trimIndent()
+                call.respondText(html, ContentType.Text.Html)
             }
 
             // 4. PUBLIC GUEST ROOM JOIN (RECEIVES SERVER-MINTED AGORA TOKEN AUTOMATICALLY)
@@ -756,6 +1183,7 @@ fun main() {
                     HttpStatusCode.OK,
                     AdminOverviewResponse(
                         autoMintEnabled = isAutoTokenMintingEnabled(),
+                        paynowEnabled = isPaynowConfigured(),
                         globalTariffPerGbUsd = globalTariffPerGbUsd,
                         connectedDevices = allConnectedDashboards.size,
                         organizations = orgs
@@ -773,7 +1201,7 @@ fun main() {
                         <title>FELLOWSHIP • PRODUCER MOTHER COMMAND HOUSE</title>
                         <style>
                             body { background: #04060A; color: #FFFFFF; font-family: Arial, sans-serif; display: flex; justify-content: center; padding: 36px 16px; margin: 0; }
-                            .card { background: #0A0F1A; border: 2px solid #00F0FF; border-radius: 24px; padding: 32px; width: 820px; max-width: 100%; box-shadow: 0 0 40px rgba(0, 240, 255, 0.2); }
+                            .card { background: #0A0F1A; border: 2px solid #00F0FF; border-radius: 24px; padding: 32px; width: 860px; max-width: 100%; box-shadow: 0 0 40px rgba(0, 240, 255, 0.2); }
                             h1 { color: #00F0FF; font-size: 20px; letter-spacing: 4px; margin: 0 0 6px 0; }
                             p { color: #8B9EB7; font-size: 11px; letter-spacing: 2px; margin: 0 0 22px 0; }
                             .banner { background: #04060A; border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; padding: 14px 18px; margin-bottom: 22px; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
@@ -793,12 +1221,13 @@ fun main() {
                             <h1>MOTHER COMMAND HOUSE</h1>
                             <p>GLOBAL PRODUCER CONTROL • AUTO-UPDATING LIVE TELEMETRY (4S)</p>
                             <div class="banner">
-                                <div id="tokenEngineBadge">AGORA TOKEN ENGINE: LOADING...</div>
-                                <div id="countsBadge">ORGANIZATIONS: 0 | LIVE DEVICES: 0</div>
+                                <div id="tokenEngineBadge">AGORA: LOADING...</div>
+                                <div id="paynowBadge">PAYNOW: LOADING...</div>
+                                <div id="countsBadge">ORGS: 0 | LIVE DEVICES: 0</div>
                             </div>
                             <label>GLOBAL PRICE PER 1 GB SPONSORED POOL (USD) — BROADCASTS TO ALL CHILD APPS</label>
                             <div class="row">
-                                <input type="number" id="tariffInput" value="$currentPrice" step="100000" />
+                                <input type="number" id="tariffInput" value="$currentPrice" step="0.50" />
                                 <button onclick="broadcastTariff()">BROADCAST GLOBALLY</button>
                             </div>
                             <div class="status" id="statusText">MAINFRAME ARMED • AUTO-PERSISTENCE ACTIVE</div>
@@ -822,12 +1251,16 @@ fun main() {
                                     const res = await fetch('/api/admin/overview');
                                     const data = await res.json();
                                     const badge = data.autoMintEnabled
-                                        ? '<span style="color:#00E676;font-weight:bold">AUTO-MINT ACTIVE (007)</span>'
-                                        : '<span style="color:#FFB300;font-weight:bold">FALLBACK TEMP TOKEN (ADD APP CERTIFICATE)</span>';
-                                    document.getElementById('tokenEngineBadge').innerHTML = 'AGORA TOKEN ENGINE: ' + badge;
+                                        ? '<span style="color:#00E676;font-weight:bold">AUTO-MINT (007)</span>'
+                                        : '<span style="color:#FFB300;font-weight:bold">FALLBACK TOKEN</span>';
+                                    const pnBadge = data.paynowEnabled
+                                        ? '<span style="color:#00E676;font-weight:bold">ARMED</span>'
+                                        : '<span style="color:#FFB300;font-weight:bold">ADD ENV KEYS</span>';
+                                    document.getElementById('tokenEngineBadge').innerHTML = 'AGORA: ' + badge;
+                                    document.getElementById('paynowBadge').innerHTML = 'PAYNOW: ' + pnBadge;
                                     document.getElementById('countsBadge').innerHTML =
-                                        'ORGANIZATIONS: <b style="color:#00F0FF">' + data.organizations.length +
-                                        '</b>  |  LIVE DEVICES: <b style="color:#00E676">' + data.connectedDevices + '</b>';
+                                        'ORGS: <b style="color:#00F0FF">' + data.organizations.length +
+                                        '</b>  |  DEVICES: <b style="color:#00E676">' + data.connectedDevices + '</b>';
 
                                     let rowsHtml = '';
                                     for (const org of data.organizations) {
@@ -921,6 +1354,33 @@ fun main() {
 @Serializable data class DrainOrgRequest(val email: String)
 
 @Serializable
+data class PaynowInitiateRequest(
+    val amountUsd: Double,
+    val method: String = "web",
+    val phone: String = ""
+)
+
+@Serializable
+data class PaynowInitiateResponse(
+    val success: Boolean,
+    val reference: String = "",
+    val redirectUrl: String = "",
+    val pollUrl: String = "",
+    val instructions: String = "",
+    val message: String = ""
+)
+
+@Serializable
+data class PaynowStatusResponse(
+    val reference: String,
+    val status: String,
+    val credited: Boolean,
+    val amountUsd: Double,
+    val liquidityUsd: Double,
+    val message: String
+)
+
+@Serializable
 data class HostStateResponse(
     val email: String,
     val companyName: String,
@@ -967,6 +1427,7 @@ data class AdminOrgOverview(
 @Serializable
 data class AdminOverviewResponse(
     val autoMintEnabled: Boolean,
+    val paynowEnabled: Boolean,
     val globalTariffPerGbUsd: Double,
     val connectedDevices: Int,
     val organizations: List<AdminOrgOverview>
