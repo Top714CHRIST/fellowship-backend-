@@ -19,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -75,7 +76,25 @@ fun isPaynowConfigured(): Boolean {
     return PAYNOW_INTEGRATION_ID.isNotBlank() && PAYNOW_INTEGRATION_KEY.isNotBlank()
 }
 
-// --- NEON POSTGRESQL PERSISTENCE ENGINE (HIKARICP + ATOMIC SETTLEMENT) ---
+fun nowCat(pattern: String): String {
+    return SimpleDateFormat(pattern, Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("Africa/Harare")
+    }.format(Date())
+}
+
+fun sanitizePipeField(raw: String, maxLen: Int): String {
+    return raw.replace("\r", " ")
+        .replace("\n", " ")
+        .replace("|", "/")
+        .trim()
+        .take(maxLen)
+}
+
+fun normalizeRoomMode(raw: String): String {
+    return if (raw.trim().equals("BROADCAST", ignoreCase = true)) "BROADCAST" else "INTERACTIVE"
+}
+
+// --- NEON POSTGRESQL PERSISTENCE ENGINE (HIKARICP + ATOMIC SETTLEMENT + SCHEDULES + ARCHIVES) ---
 object NeonDatabase {
     @Volatile
     private var dataSource: HikariDataSource? = null
@@ -152,10 +171,44 @@ object NeonDatabase {
                         )
                         """.trimIndent()
                     )
+                    st.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS scheduled_sessions (
+                            id TEXT PRIMARY KEY,
+                            host_email TEXT NOT NULL,
+                            title TEXT NOT NULL,
+                            scheduled_for TEXT NOT NULL,
+                            room_code TEXT NOT NULL,
+                            room_mode TEXT NOT NULL DEFAULT 'INTERACTIVE',
+                            status TEXT NOT NULL DEFAULT 'UPCOMING',
+                            created_at TEXT NOT NULL DEFAULT ''
+                        )
+                        """.trimIndent()
+                    )
+                    st.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS session_archives (
+                            id TEXT PRIMARY KEY,
+                            host_email TEXT NOT NULL,
+                            title TEXT NOT NULL,
+                            room_code TEXT NOT NULL,
+                            room_mode TEXT NOT NULL DEFAULT 'INTERACTIVE',
+                            started_at TEXT NOT NULL,
+                            ended_at TEXT NOT NULL,
+                            duration_seconds BIGINT NOT NULL DEFAULT 0,
+                            peak_guests INT NOT NULL DEFAULT 0,
+                            consumed_mb DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                            estimated_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                            termination_reason TEXT NOT NULL DEFAULT '',
+                            chat_transcript_json TEXT NOT NULL DEFAULT '[]',
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """.trimIndent()
+                    )
                 }
             }
             dataSource = ds
-            println("NEON DB: Connected and schema verified.")
+            println("NEON DB: Connected and schema verified (including schedules & archives).")
         } catch (e: Exception) {
             System.err.println("NEON DB INIT FAILED — falling back to local JSON: ${e.message}")
             e.printStackTrace()
@@ -196,7 +249,7 @@ object NeonDatabase {
                     }
                 }
 
-                // 3. Load recent purchase logs per host
+                // 3. Load purchase logs, upcoming schedules, and archived sessions per host
                 for (acc in hostAccounts.values) {
                     conn.prepareStatement(
                         """
@@ -216,6 +269,74 @@ object NeonDatabase {
                                         gbAdded = rs.getDouble("gb_added"),
                                         costDeductedUsd = rs.getDouble("cost_deducted_usd"),
                                         remainingLiquidityUsd = rs.getDouble("remaining_liquidity_usd")
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    conn.prepareStatement(
+                        """
+                        SELECT id, title, scheduled_for, room_code, room_mode, status, created_at
+                        FROM scheduled_sessions
+                        WHERE host_email = ? AND status = 'UPCOMING'
+                        ORDER BY created_at DESC
+                        LIMIT 25
+                        """.trimIndent()
+                    ).use { ps ->
+                        ps.setString(1, acc.email)
+                        ps.executeQuery().use { rs ->
+                            while (rs.next()) {
+                                acc.scheduledSessions.add(
+                                    ScheduledSessionRecord(
+                                        id = rs.getString("id"),
+                                        title = rs.getString("title"),
+                                        scheduledFor = rs.getString("scheduled_for"),
+                                        roomCode = rs.getString("room_code"),
+                                        roomMode = rs.getString("room_mode"),
+                                        status = rs.getString("status"),
+                                        createdAt = rs.getString("created_at")
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    conn.prepareStatement(
+                        """
+                        SELECT id, title, room_code, room_mode, started_at, ended_at, duration_seconds,
+                               peak_guests, consumed_mb, estimated_cost_usd, termination_reason, chat_transcript_json
+                        FROM session_archives
+                        WHERE host_email = ?
+                        ORDER BY created_at DESC
+                        LIMIT 30
+                        """.trimIndent()
+                    ).use { ps ->
+                        ps.setString(1, acc.email)
+                        ps.executeQuery().use { rs ->
+                            while (rs.next()) {
+                                val transcriptJson = rs.getString("chat_transcript_json").orEmpty()
+                                val messages = runCatching {
+                                    persistenceJson.decodeFromString(
+                                        ListSerializer(RoomChatMessage.serializer()),
+                                        transcriptJson
+                                    )
+                                }.getOrDefault(emptyList())
+
+                                acc.archivedSessions.add(
+                                    SessionArchiveRecord(
+                                        id = rs.getString("id"),
+                                        title = rs.getString("title"),
+                                        roomCode = rs.getString("room_code"),
+                                        roomMode = rs.getString("room_mode"),
+                                        startedAt = rs.getString("started_at"),
+                                        endedAt = rs.getString("ended_at"),
+                                        durationSeconds = rs.getLong("duration_seconds"),
+                                        peakGuests = rs.getInt("peak_guests"),
+                                        consumedMb = rs.getDouble("consumed_mb"),
+                                        estimatedCostUsd = rs.getDouble("estimated_cost_usd"),
+                                        terminationReason = rs.getString("termination_reason"),
+                                        chatTranscript = messages
                                     )
                                 )
                             }
@@ -323,6 +444,91 @@ object NeonDatabase {
             }
         } catch (e: Exception) {
             System.err.println("NEON DB PURCHASE LOG ERROR: ${e.message}")
+        }
+    }
+
+    fun upsertScheduledSession(hostEmail: String, session: ScheduledSessionRecord) {
+        val ds = dataSource ?: return
+        try {
+            ds.connection.use { conn ->
+                conn.prepareStatement(
+                    """
+                    INSERT INTO scheduled_sessions (id, host_email, title, scheduled_for, room_code, room_mode, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (id) DO UPDATE SET
+                        title = EXCLUDED.title,
+                        scheduled_for = EXCLUDED.scheduled_for,
+                        room_mode = EXCLUDED.room_mode,
+                        status = EXCLUDED.status
+                    """.trimIndent()
+                ).use { ps ->
+                    ps.setString(1, session.id)
+                    ps.setString(2, hostEmail)
+                    ps.setString(3, session.title)
+                    ps.setString(4, session.scheduledFor)
+                    ps.setString(5, session.roomCode)
+                    ps.setString(6, session.roomMode)
+                    ps.setString(7, session.status)
+                    ps.setString(8, session.createdAt)
+                    ps.executeUpdate()
+                }
+            }
+        } catch (e: Exception) {
+            System.err.println("NEON DB SCHEDULE UPSERT ERROR: ${e.message}")
+        }
+    }
+
+    fun deleteScheduledSession(id: String) {
+        val ds = dataSource ?: return
+        try {
+            ds.connection.use { conn ->
+                conn.prepareStatement("DELETE FROM scheduled_sessions WHERE id = ?").use { ps ->
+                    ps.setString(1, id)
+                    ps.executeUpdate()
+                }
+            }
+        } catch (e: Exception) {
+            System.err.println("NEON DB SCHEDULE DELETE ERROR: ${e.message}")
+        }
+    }
+
+    fun insertSessionArchive(hostEmail: String, archive: SessionArchiveRecord) {
+        val ds = dataSource ?: return
+        try {
+            val transcriptJson = persistenceJson.encodeToString(
+                ListSerializer(RoomChatMessage.serializer()),
+                archive.chatTranscript
+            )
+            ds.connection.use { conn ->
+                conn.prepareStatement(
+                    """
+                    INSERT INTO session_archives (
+                        id, host_email, title, room_code, room_mode, started_at, ended_at,
+                        duration_seconds, peak_guests, consumed_mb, estimated_cost_usd,
+                        termination_reason, chat_transcript_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (id) DO NOTHING
+                    """.trimIndent()
+                ).use { ps ->
+                    ps.setString(1, archive.id)
+                    ps.setString(2, hostEmail)
+                    ps.setString(3, archive.title)
+                    ps.setString(4, archive.roomCode)
+                    ps.setString(5, archive.roomMode)
+                    ps.setString(6, archive.startedAt)
+                    ps.setString(7, archive.endedAt)
+                    ps.setLong(8, archive.durationSeconds)
+                    ps.setInt(9, archive.peakGuests)
+                    ps.setDouble(10, archive.consumedMb)
+                    ps.setDouble(11, archive.estimatedCostUsd)
+                    ps.setString(12, archive.terminationReason)
+                    ps.setString(13, transcriptJson)
+                    ps.executeUpdate()
+                }
+            }
+        } catch (e: Exception) {
+            System.err.println("NEON DB ARCHIVE INSERT ERROR: ${e.message}")
         }
     }
 
@@ -685,6 +891,7 @@ val paymentLock = Any()
 val persistenceJson = Json {
     prettyPrint = true
     ignoreUnknownKeys = true
+    encodeDefaults = true
 }
 val stateBackupFile = File("fellowship_state.json")
 
@@ -699,7 +906,44 @@ class HostAccount(
     @Volatile var dataPoolMb: Double = STARTING_POOL_MB,
     @Volatile var activeRoomCode: String? = null,
     val purchaseHistory: CopyOnWriteArrayList<ServerPurchaseLog> = CopyOnWriteArrayList(),
+    val scheduledSessions: CopyOnWriteArrayList<ScheduledSessionRecord> = CopyOnWriteArrayList(),
+    val archivedSessions: CopyOnWriteArrayList<SessionArchiveRecord> = CopyOnWriteArrayList(),
     val dashboardSessions: CopyOnWriteArraySet<DefaultWebSocketServerSession> = CopyOnWriteArraySet()
+)
+
+@Serializable
+data class RoomChatMessage(
+    val timestamp: String,
+    val role: String,   // "HOST", "GUEST", "ANNOUNCE", "SYSTEM"
+    val sender: String,
+    val text: String
+)
+
+@Serializable
+data class ScheduledSessionRecord(
+    val id: String,
+    val title: String,
+    val scheduledFor: String,
+    val roomCode: String,
+    val roomMode: String = "INTERACTIVE",
+    val status: String = "UPCOMING",
+    val createdAt: String = ""
+)
+
+@Serializable
+data class SessionArchiveRecord(
+    val id: String,
+    val title: String,
+    val roomCode: String,
+    val roomMode: String = "INTERACTIVE",
+    val startedAt: String,
+    val endedAt: String,
+    val durationSeconds: Long,
+    val peakGuests: Int,
+    val consumedMb: Double,
+    val estimatedCostUsd: Double,
+    val terminationReason: String,
+    val chatTranscript: List<RoomChatMessage> = emptyList()
 )
 
 @Serializable
@@ -735,7 +979,9 @@ data class PersistedHostAccount(
     val password: String,
     val liquidityUsd: Double,
     val dataPoolMb: Double,
-    val purchaseHistory: List<ServerPurchaseLog> = emptyList()
+    val purchaseHistory: List<ServerPurchaseLog> = emptyList(),
+    val scheduledSessions: List<ScheduledSessionRecord> = emptyList(),
+    val archivedSessions: List<SessionArchiveRecord> = emptyList()
 )
 
 @Serializable
@@ -756,7 +1002,9 @@ fun saveLocalFallbackJson() {
                         password = acc.password,
                         liquidityUsd = acc.liquidityUsd,
                         dataPoolMb = acc.dataPoolMb,
-                        purchaseHistory = acc.purchaseHistory.take(25)
+                        purchaseHistory = acc.purchaseHistory.take(25),
+                        scheduledSessions = acc.scheduledSessions.take(25),
+                        archivedSessions = acc.archivedSessions.take(30)
                     )
                 }
             }
@@ -818,6 +1066,30 @@ suspend fun persistPaynowTransaction(tx: PaynowTransactionRecord) = withContext(
     }
 }
 
+suspend fun persistScheduledSession(hostEmail: String, session: ScheduledSessionRecord) = withContext(Dispatchers.IO) {
+    if (NeonDatabase.isConnected) {
+        NeonDatabase.upsertScheduledSession(hostEmail, session)
+    } else {
+        saveLocalFallbackJson()
+    }
+}
+
+suspend fun removePersistedSchedule(id: String) = withContext(Dispatchers.IO) {
+    if (NeonDatabase.isConnected) {
+        NeonDatabase.deleteScheduledSession(id)
+    } else {
+        saveLocalFallbackJson()
+    }
+}
+
+suspend fun persistSessionArchive(hostEmail: String, archive: SessionArchiveRecord) = withContext(Dispatchers.IO) {
+    if (NeonDatabase.isConnected) {
+        NeonDatabase.insertSessionArchive(hostEmail, archive)
+    } else {
+        saveLocalFallbackJson()
+    }
+}
+
 fun initializeMainframeStorage() {
     NeonDatabase.init()
 
@@ -836,7 +1108,9 @@ fun initializeMainframeStorage() {
                         password = saved.password,
                         liquidityUsd = saved.liquidityUsd,
                         dataPoolMb = saved.dataPoolMb,
-                        purchaseHistory = CopyOnWriteArrayList(saved.purchaseHistory)
+                        purchaseHistory = CopyOnWriteArrayList(saved.purchaseHistory),
+                        scheduledSessions = CopyOnWriteArrayList(saved.scheduledSessions),
+                        archivedSessions = CopyOnWriteArrayList(saved.archivedSessions)
                     )
                 }
                 restored.transactions.forEach { tx ->
@@ -881,12 +1155,99 @@ data class RoomParticipant(
 class SponsoredRoom(
     val code: String,
     val hostEmail: String,
+    val title: String,
+    val roomMode: String,
     val channelName: String,
     val agoraToken: String,
+    val startedAtMs: Long = System.currentTimeMillis(),
+    val startedAtStr: String = nowCat("yyyy-MM-dd HH:mm"),
     @Volatile var isActive: Boolean = true,
+    @Volatile var archived: Boolean = false,
     @Volatile var totalConsumedMb: Double = 0.0,
-    val participants: CopyOnWriteArraySet<RoomParticipant> = CopyOnWriteArraySet()
+    @Volatile var peakGuests: Int = 0,
+    val participants: CopyOnWriteArraySet<RoomParticipant> = CopyOnWriteArraySet(),
+    val chatLog: CopyOnWriteArrayList<RoomChatMessage> = CopyOnWriteArrayList()
 )
+
+fun generateUniqueRoomCode(): String {
+    var code: String
+    do {
+        code = Random.nextInt(100000, 999999).toString()
+        val reservedInSchedule = hostAccounts.values.any { acc ->
+            acc.scheduledSessions.any { it.roomCode == code && it.status == "UPCOMING" }
+        }
+    } while (activeRooms.containsKey(code) || reservedInSchedule)
+    return code
+}
+
+fun findUpcomingScheduleByCode(code: String): Pair<HostAccount, ScheduledSessionRecord>? {
+    for (acc in hostAccounts.values) {
+        val match = acc.scheduledSessions.firstOrNull { it.roomCode == code && it.status == "UPCOMING" }
+        if (match != null) return acc to match
+    }
+    return null
+}
+
+suspend fun openLiveRoomForHost(
+    account: HostAccount,
+    requestedCode: String?,
+    title: String,
+    roomMode: String
+): SponsoredRoom {
+    account.activeRoomCode?.let { prevCode ->
+        activeRooms[prevCode]?.let { oldRoom ->
+            if (oldRoom.isActive) enforceRoomCutoff(oldRoom, "HOST_OPENED_NEW_SECTOR")
+        }
+    }
+
+    val roomCode = if (!requestedCode.isNullOrBlank() && activeRooms[requestedCode]?.isActive != true) {
+        requestedCode
+    } else {
+        generateUniqueRoomCode()
+    }
+
+    val autoMint = isAutoTokenMintingEnabled()
+    val channelName = if (autoMint) "ROOM_$roomCode" else "SECTOR_ALPHA"
+    val mintedToken = if (autoMint) {
+        AgoraTokenGenerator.buildRtcToken(
+            appId = AGORA_APP_ID,
+            appCertificate = AGORA_APP_CERTIFICATE,
+            channelName = channelName,
+            uid = 0,
+            expireSeconds = 86_400
+        )
+    } else {
+        FALLBACK_TEMP_TOKEN
+    }
+
+    val cleanTitle = sanitizePipeField(title, 60).ifBlank { "${account.companyName} LIVE" }
+    val cleanMode = normalizeRoomMode(roomMode)
+
+    val room = SponsoredRoom(
+        code = roomCode,
+        hostEmail = account.email,
+        title = cleanTitle,
+        roomMode = cleanMode,
+        channelName = channelName,
+        agoraToken = mintedToken
+    )
+    room.chatLog.add(
+        RoomChatMessage(
+            timestamp = nowCat("HH:mm"),
+            role = "SYSTEM",
+            sender = "MAINFRAME",
+            text = "SESSION STARTED • $cleanTitle ($cleanMode)"
+        )
+    )
+
+    activeRooms[roomCode] = room
+    synchronized(account) {
+        account.activeRoomCode = roomCode
+    }
+
+    pushStateToOrganization(account, "ROOM $roomCode OPENED • $cleanTitle")
+    return room
+}
 
 fun buildHostStateResponse(account: HostAccount): HostStateResponse {
     synchronized(account) {
@@ -897,7 +1258,9 @@ fun buildHostStateResponse(account: HostAccount): HostStateResponse {
             tariffPerGbUsd = globalTariffPerGbUsd,
             dataPoolMb = account.dataPoolMb,
             activeRoomCode = account.activeRoomCode,
-            purchaseHistory = account.purchaseHistory.take(10)
+            purchaseHistory = account.purchaseHistory.take(10),
+            scheduledSessions = account.scheduledSessions.take(20),
+            archivedSessions = account.archivedSessions.take(25)
         )
     }
 }
@@ -972,7 +1335,6 @@ suspend fun applyPaynowSettlement(
                     creditedAmount = amountUsd
                 }
             } else {
-                // Already credited in DB — sync in-memory flags
                 synchronized(paymentLock) {
                     if (paynowRef.isNotBlank()) tx.paynowReference = paynowRef
                     if (tx.credited) tx.status = "PAID"
@@ -1035,6 +1397,9 @@ suspend fun broadcastRoomSync(room: SponsoredRoom) {
         }
     }
     val guestCount = room.participants.count { it.role == "GUEST" }
+    if (guestCount > room.peakGuests) {
+        room.peakGuests = guestCount
+    }
     val payload = "POOL_SYNC:$remainingMb|${room.totalConsumedMb}|$guestCount|$status"
     for (p in room.participants) {
         try {
@@ -1045,8 +1410,32 @@ suspend fun broadcastRoomSync(room: SponsoredRoom) {
     }
 }
 
+suspend fun broadcastRoomChat(room: SponsoredRoom, msg: RoomChatMessage) {
+    room.chatLog.add(msg)
+    if (room.chatLog.size > 200) {
+        runCatching { room.chatLog.removeAt(0) }
+    }
+    val frameText = "CHAT_MSG:${msg.timestamp}|${msg.role}|${msg.sender}|${msg.text}"
+    for (p in room.participants) {
+        try {
+            p.session.send(Frame.Text(frameText))
+        } catch (_: Exception) {
+            room.participants.remove(p)
+        }
+    }
+}
+
 suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String) {
-    room.isActive = false
+    val shouldArchive = synchronized(room) {
+        room.isActive = false
+        if (room.archived) {
+            false
+        } else {
+            room.archived = true
+            true
+        }
+    }
+
     val account = hostAccounts[room.hostEmail]
     if (account != null) {
         synchronized(account) {
@@ -1056,6 +1445,40 @@ suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String) {
         }
         persistAccount(account)
     }
+
+    if (shouldArchive && account != null) {
+        val endedAtStr = nowCat("yyyy-MM-dd HH:mm")
+        val durationSec = ((System.currentTimeMillis() - room.startedAtMs) / 1000L).coerceAtLeast(1L)
+        val estimatedCostUsd = (room.totalConsumedMb / 1024.0) * globalTariffPerGbUsd
+        room.chatLog.add(
+            RoomChatMessage(
+                timestamp = nowCat("HH:mm"),
+                role = "SYSTEM",
+                sender = "MAINFRAME",
+                text = "SESSION ARCHIVED • ${reason.replace("_", " ")}"
+            )
+        )
+        val archive = SessionArchiveRecord(
+            id = "ARC-${System.currentTimeMillis()}-${Random.nextInt(100, 999)}",
+            title = room.title,
+            roomCode = room.code,
+            roomMode = room.roomMode,
+            startedAt = room.startedAtStr,
+            endedAt = endedAtStr,
+            durationSeconds = durationSec,
+            peakGuests = room.peakGuests,
+            consumedMb = room.totalConsumedMb,
+            estimatedCostUsd = estimatedCostUsd,
+            terminationReason = reason.replace("_", " "),
+            chatTranscript = room.chatLog.toList()
+        )
+        account.archivedSessions.add(0, archive)
+        while (account.archivedSessions.size > 50) {
+            account.archivedSessions.removeAt(account.archivedSessions.size - 1)
+        }
+        persistSessionArchive(account.email, archive)
+    }
+
     for (p in room.participants) {
         try {
             p.session.send(Frame.Text("CUTOFF:$reason"))
@@ -1064,7 +1487,7 @@ suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String) {
         }
     }
     if (account != null) {
-        pushStateToOrganization(account, "ROOM ${room.code} TERMINATED: $reason")
+        pushStateToOrganization(account, "ROOM ${room.code} ARCHIVED: ${reason.replace("_", " ")}")
     }
 }
 
@@ -1118,6 +1541,7 @@ fun main() {
             json(Json {
                 prettyPrint = true
                 ignoreUnknownKeys = true
+                encodeDefaults = true
             })
         }
         install(WebSockets) {
@@ -1228,6 +1652,11 @@ fun main() {
                     call.respond(HttpStatusCode.OK, buildHostStateResponse(account))
                 }
 
+                get("/api/archives") {
+                    val account = call.currentHost() ?: return@get call.respond(HttpStatusCode.Unauthorized)
+                    call.respond(HttpStatusCode.OK, account.archivedSessions.take(30))
+                }
+
                 post("/api/host/topup") {
                     val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
                     var newLog: ServerPurchaseLog? = null
@@ -1237,7 +1666,7 @@ fun main() {
                         if (account.liquidityUsd >= rateUsed) {
                             account.liquidityUsd -= rateUsed
                             account.dataPoolMb += 1024.0
-                            val now = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+                            val now = nowCat("HH:mm:ss")
                             val log = ServerPurchaseLog(
                                 timestamp = now,
                                 gbAdded = 1.0,
@@ -1255,7 +1684,18 @@ fun main() {
                         val rateStr = String.format(Locale.US, "%,.2f", rateUsed)
                         pushStateToOrganization(account, "POOL TOP-UP: +1.00 GB (-$$rateStr)")
                         account.activeRoomCode?.let { code ->
-                            activeRooms[code]?.let { room -> broadcastRoomSync(room) }
+                            activeRooms[code]?.let { room ->
+                                broadcastRoomSync(room)
+                                broadcastRoomChat(
+                                    room,
+                                    RoomChatMessage(
+                                        timestamp = nowCat("HH:mm"),
+                                        role = "SYSTEM",
+                                        sender = "MAINFRAME",
+                                        text = "HOST INJECTED +1.00 GB TO DATA SHIELD"
+                                    )
+                                )
+                            }
                         }
                         call.respond(HttpStatusCode.OK, buildHostStateResponse(account))
                     } else {
@@ -1264,6 +1704,99 @@ fun main() {
                             MessageResponse("INSUFFICIENT VAULT LIQUIDITY FOR 1 GB TARIFF.")
                         )
                     }
+                }
+
+                // SCHEDULE ENGINE: CREATE A RESERVED 6-DIGIT MEETING
+                post("/api/schedules/create") {
+                    val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
+                    val req = call.receive<CreateScheduleRequest>()
+                    val cleanTitle = sanitizePipeField(req.title, 60)
+                    val cleanWhen = sanitizePipeField(req.scheduledFor, 40)
+                    if (cleanTitle.isBlank() || cleanWhen.isBlank()) {
+                        call.respond(
+                            HttpStatusCode.BadRequest,
+                            ScheduleActionResponse(success = false, message = "ENTER MEETING TITLE AND DATE/TIME.")
+                        )
+                        return@post
+                    }
+
+                    val reservedCode = generateUniqueRoomCode()
+                    val record = ScheduledSessionRecord(
+                        id = "SCH-${System.currentTimeMillis()}-${Random.nextInt(100, 999)}",
+                        title = cleanTitle.uppercase(Locale.US),
+                        scheduledFor = cleanWhen,
+                        roomCode = reservedCode,
+                        roomMode = normalizeRoomMode(req.roomMode),
+                        status = "UPCOMING",
+                        createdAt = nowCat("yyyy-MM-dd HH:mm:ss")
+                    )
+                    account.scheduledSessions.add(0, record)
+                    persistScheduledSession(account.email, record)
+                    pushStateToOrganization(account, "SCHEDULED: ${record.title} (CODE ${record.roomCode})")
+
+                    call.respond(
+                        HttpStatusCode.OK,
+                        ScheduleActionResponse(
+                            success = true,
+                            session = record,
+                            message = "RESERVED CODE ${record.roomCode} FOR ${record.scheduledFor}"
+                        )
+                    )
+                }
+
+                // SCHEDULE ENGINE: LAUNCH A SCHEDULED MEETING USING ITS EXACT RESERVED 6-DIGIT CODE
+                post("/api/schedules/launch") {
+                    val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
+                    val req = call.receive<ScheduleIdRequest>()
+                    val sched = account.scheduledSessions.firstOrNull { it.id == req.id }
+                    if (sched == null) {
+                        call.respond(HttpStatusCode.NotFound, MessageResponse("SCHEDULED SESSION NOT FOUND."))
+                        return@post
+                    }
+
+                    val poolAvailable = synchronized(account) { account.dataPoolMb }
+                    if (poolAvailable <= 0.0) {
+                        call.respond(
+                            HttpStatusCode.PaymentRequired,
+                            MessageResponse("HOST DATA SHIELD DEPLETED. ADD +1 GB POOL FIRST.")
+                        )
+                        return@post
+                    }
+
+                    account.scheduledSessions.remove(sched)
+                    removePersistedSchedule(sched.id)
+
+                    val room = openLiveRoomForHost(
+                        account = account,
+                        requestedCode = sched.roomCode,
+                        title = sched.title,
+                        roomMode = sched.roomMode
+                    )
+                    call.respond(
+                        HttpStatusCode.OK,
+                        CreateRoomResponse(
+                            roomCode = room.code,
+                            channelName = room.channelName,
+                            agoraToken = room.agoraToken,
+                            hostDataPoolMb = poolAvailable,
+                            tokenMode = if (isAutoTokenMintingEnabled()) "AUTO_MINTED" else "FALLBACK_TEMP",
+                            title = room.title,
+                            roomMode = room.roomMode
+                        )
+                    )
+                }
+
+                // SCHEDULE ENGINE: CANCEL AN UPCOMING SCHEDULE
+                post("/api/schedules/cancel") {
+                    val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
+                    val req = call.receive<ScheduleIdRequest>()
+                    val sched = account.scheduledSessions.firstOrNull { it.id == req.id }
+                    if (sched != null) {
+                        account.scheduledSessions.remove(sched)
+                        removePersistedSchedule(sched.id)
+                        pushStateToOrganization(account, "SCHEDULE CANCELED: ${sched.title}")
+                    }
+                    call.respond(HttpStatusCode.OK, MessageResponse("SCHEDULE CANCELED"))
                 }
 
                 // PILLAR 4: INITIATE PAYNOW DEPOSIT (WEB CHECKOUT OR ECOCASH / ONEMONEY EXPRESS)
@@ -1331,7 +1864,7 @@ fun main() {
                         val browserUrl = resMap["browserurl"].orEmpty()
                         val pollUrl = resMap["pollurl"].orEmpty()
                         val instructions = resMap["instructions"].orEmpty()
-                        val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+                        val now = nowCat("yyyy-MM-dd HH:mm:ss")
 
                         val txRecord = PaynowTransactionRecord(
                             reference = reference,
@@ -1427,51 +1960,23 @@ fun main() {
                         return@post
                     }
 
-                    account.activeRoomCode?.let { prevCode ->
-                        activeRooms[prevCode]?.let { oldRoom ->
-                            if (oldRoom.isActive) enforceRoomCutoff(oldRoom, "HOST_OPENED_NEW_SECTOR")
-                        }
-                    }
-
-                    var generatedCode: String
-                    do {
-                        generatedCode = Random.nextInt(100000, 999999).toString()
-                    } while (activeRooms.containsKey(generatedCode))
-
-                    val autoMint = isAutoTokenMintingEnabled()
-                    val channelName = if (autoMint) "ROOM_$generatedCode" else "SECTOR_ALPHA"
-                    val mintedToken = if (autoMint) {
-                        AgoraTokenGenerator.buildRtcToken(
-                            appId = AGORA_APP_ID,
-                            appCertificate = AGORA_APP_CERTIFICATE,
-                            channelName = channelName,
-                            uid = 0,
-                            expireSeconds = 86_400
-                        )
-                    } else {
-                        FALLBACK_TEMP_TOKEN
-                    }
-
-                    val room = SponsoredRoom(
-                        code = generatedCode,
-                        hostEmail = account.email,
-                        channelName = channelName,
-                        agoraToken = mintedToken
+                    val req = runCatching { call.receive<CreateRoomRequest>() }.getOrDefault(CreateRoomRequest())
+                    val room = openLiveRoomForHost(
+                        account = account,
+                        requestedCode = null,
+                        title = req.title.ifBlank { "${account.companyName} LIVE COMMS" },
+                        roomMode = req.roomMode
                     )
-                    activeRooms[generatedCode] = room
-                    synchronized(account) {
-                        account.activeRoomCode = generatedCode
-                    }
-
-                    pushStateToOrganization(account, "ROOM $generatedCode OPENED • AUTO-TOKEN READY")
                     call.respond(
                         HttpStatusCode.OK,
                         CreateRoomResponse(
-                            roomCode = generatedCode,
+                            roomCode = room.code,
                             channelName = room.channelName,
                             agoraToken = room.agoraToken,
                             hostDataPoolMb = poolAvailable,
-                            tokenMode = if (autoMint) "AUTO_MINTED" else "FALLBACK_TEMP"
+                            tokenMode = if (isAutoTokenMintingEnabled()) "AUTO_MINTED" else "FALLBACK_TEMP",
+                            title = room.title,
+                            roomMode = room.roomMode
                         )
                     )
                 }
@@ -1483,7 +1988,7 @@ fun main() {
                     if (room != null && room.isActive && room.hostEmail == account.email) {
                         enforceRoomCutoff(room, "HOST_TERMINATED_SESSION")
                     }
-                    call.respond(HttpStatusCode.OK, MessageResponse("ROOM CLOSED"))
+                    call.respond(HttpStatusCode.OK, MessageResponse("ROOM CLOSED & ARCHIVED"))
                 }
             }
 
@@ -1546,26 +2051,45 @@ fun main() {
                 call.respondText(html, ContentType.Text.Html)
             }
 
-            // 4. PUBLIC GUEST ROOM JOIN (RECEIVES SERVER-MINTED AGORA TOKEN AUTOMATICALLY)
+            // 4. PUBLIC GUEST ROOM JOIN (SUPPORTS SCHEDULED PRE-JOIN STATUS & AUTO-TOKEN)
             post("/api/rooms/join") {
                 val req = call.receive<JoinRoomRequest>()
-                val room = activeRooms[req.roomCode.trim()]
+                val cleanCode = req.roomCode.trim()
+                val room = activeRooms[cleanCode]
                 val hostAccount = room?.let { hostAccounts[it.hostEmail] }
                 val poolAvailable = hostAccount?.let { synchronized(it) { it.dataPoolMb } } ?: 0.0
 
                 when {
                     room == null || !room.isActive || hostAccount == null -> {
-                        call.respond(
-                            HttpStatusCode.NotFound,
-                            JoinRoomResponse(
-                                allowed = false,
-                                channelName = "",
-                                agoraToken = "",
-                                hostDataPoolMb = 0.0,
-                                hostCompany = "",
-                                message = "INVALID OR EXPIRED HOST ACCESS CODE."
+                        val upcoming = findUpcomingScheduleByCode(cleanCode)
+                        if (upcoming != null) {
+                            val (schedHost, sched) = upcoming
+                            call.respond(
+                                HttpStatusCode.Conflict,
+                                JoinRoomResponse(
+                                    allowed = false,
+                                    channelName = "",
+                                    agoraToken = "",
+                                    hostDataPoolMb = 0.0,
+                                    hostCompany = schedHost.companyName,
+                                    title = sched.title,
+                                    roomMode = sched.roomMode,
+                                    message = "${sched.title} IS SCHEDULED FOR ${sched.scheduledFor} • WAITING FOR ${schedHost.companyName} TO START."
+                                )
                             )
-                        )
+                        } else {
+                            call.respond(
+                                HttpStatusCode.NotFound,
+                                JoinRoomResponse(
+                                    allowed = false,
+                                    channelName = "",
+                                    agoraToken = "",
+                                    hostDataPoolMb = 0.0,
+                                    hostCompany = "",
+                                    message = "INVALID OR EXPIRED HOST ACCESS CODE."
+                                )
+                            )
+                        }
                     }
                     poolAvailable <= 0.0 -> {
                         call.respond(
@@ -1576,6 +2100,8 @@ fun main() {
                                 agoraToken = "",
                                 hostDataPoolMb = 0.0,
                                 hostCompany = hostAccount.companyName,
+                                title = room.title,
+                                roomMode = room.roomMode,
                                 message = "HOST DATA SHIELD DEPLETED (0.00 MB)."
                             )
                         )
@@ -1589,6 +2115,8 @@ fun main() {
                                 agoraToken = room.agoraToken,
                                 hostDataPoolMb = poolAvailable,
                                 hostCompany = hostAccount.companyName,
+                                title = room.title,
+                                roomMode = room.roomMode,
                                 message = "SPONSORED BY ${hostAccount.companyName} • FREE ENTRY"
                             )
                         )
@@ -1631,7 +2159,7 @@ fun main() {
                 }
             }
 
-            // 6. LIVE ROOM METERING & CUTOFF ENFORCEMENT WEBSOCKET
+            // 6. LIVE ROOM METERING, IN-ROOM CHAT & CUTOFF ENFORCEMENT WEBSOCKET
             webSocket("/ws/room/{code}") {
                 val code = call.parameters["code"] ?: ""
                 val role = call.request.queryParameters["role"]?.uppercase() ?: "GUEST"
@@ -1652,15 +2180,58 @@ fun main() {
 
                 val participant = RoomParticipant(session = this, role = role)
                 room.participants.add(participant)
+
+                // Replay existing room chat & announcements to the newly joined participant
+                for (past in room.chatLog) {
+                    runCatching {
+                        send(Frame.Text("CHAT_MSG:${past.timestamp}|${past.role}|${past.sender}|${past.text}"))
+                    }
+                }
                 broadcastRoomSync(room)
 
                 try {
                     for (frame in incoming) {
                         if (frame is Frame.Text) {
                             val text = frame.readText()
-                            if (text.startsWith("USAGE:")) {
-                                val deltaMb = text.removePrefix("USAGE:").toDoubleOrNull() ?: 0.0
-                                processReportedDataUsage(room, deltaMb)
+                            when {
+                                text.startsWith("USAGE:") -> {
+                                    val deltaMb = text.removePrefix("USAGE:").toDoubleOrNull() ?: 0.0
+                                    processReportedDataUsage(room, deltaMb)
+                                }
+                                text.startsWith("CHAT:") -> {
+                                    val body = text.removePrefix("CHAT:")
+                                    val parts = body.split("|", limit = 2)
+                                    val rawSender = if (parts.size == 2) parts[0] else role
+                                    val rawMsg = if (parts.size == 2) parts[1] else parts[0]
+                                    val cleanSender = sanitizePipeField(rawSender, 28)
+                                        .ifBlank { if (role == "HOST") hostAccount.companyName else "GUEST" }
+                                    val cleanMsg = sanitizePipeField(rawMsg, 400)
+                                    if (cleanMsg.isNotBlank()) {
+                                        broadcastRoomChat(
+                                            room,
+                                            RoomChatMessage(
+                                                timestamp = nowCat("HH:mm"),
+                                                role = role,
+                                                sender = cleanSender,
+                                                text = cleanMsg
+                                            )
+                                        )
+                                    }
+                                }
+                                text.startsWith("ANNOUNCE:") && role == "HOST" -> {
+                                    val cleanMsg = sanitizePipeField(text.removePrefix("ANNOUNCE:"), 400)
+                                    if (cleanMsg.isNotBlank()) {
+                                        broadcastRoomChat(
+                                            room,
+                                            RoomChatMessage(
+                                                timestamp = nowCat("HH:mm"),
+                                                role = "ANNOUNCE",
+                                                sender = hostAccount.companyName,
+                                                text = cleanMsg
+                                            )
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1881,6 +2452,31 @@ fun main() {
 @Serializable data class DrainOrgRequest(val email: String)
 
 @Serializable
+data class CreateRoomRequest(
+    val title: String = "",
+    val roomMode: String = "INTERACTIVE"
+)
+
+@Serializable
+data class CreateScheduleRequest(
+    val title: String,
+    val scheduledFor: String,
+    val roomMode: String = "INTERACTIVE"
+)
+
+@Serializable
+data class ScheduleIdRequest(
+    val id: String
+)
+
+@Serializable
+data class ScheduleActionResponse(
+    val success: Boolean,
+    val session: ScheduledSessionRecord? = null,
+    val message: String = ""
+)
+
+@Serializable
 data class PaynowInitiateRequest(
     val amountUsd: Double,
     val method: String = "web",
@@ -1915,7 +2511,9 @@ data class HostStateResponse(
     val tariffPerGbUsd: Double,
     val dataPoolMb: Double,
     val activeRoomCode: String?,
-    val purchaseHistory: List<ServerPurchaseLog>
+    val purchaseHistory: List<ServerPurchaseLog>,
+    val scheduledSessions: List<ScheduledSessionRecord> = emptyList(),
+    val archivedSessions: List<SessionArchiveRecord> = emptyList()
 )
 
 @Serializable
@@ -1924,7 +2522,9 @@ data class CreateRoomResponse(
     val channelName: String,
     val agoraToken: String,
     val hostDataPoolMb: Double,
-    val tokenMode: String
+    val tokenMode: String,
+    val title: String = "LIVE SESSION",
+    val roomMode: String = "INTERACTIVE"
 )
 
 @Serializable data class JoinRoomRequest(val roomCode: String)
@@ -1936,6 +2536,8 @@ data class JoinRoomResponse(
     val agoraToken: String,
     val hostDataPoolMb: Double,
     val hostCompany: String,
+    val title: String = "LIVE SESSION",
+    val roomMode: String = "INTERACTIVE",
     val message: String
 )
 
