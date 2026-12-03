@@ -1,3 +1,7 @@
+// ============================================================
+// === START OF Main.kt — BATCH 1 OF 2 (REPLACE FULL FILE)  ===
+// ============================================================
+
 import com.auth0.jwt.JWT
 import com.auth0.jwt.algorithms.Algorithm
 import com.zaxxer.hikari.HikariConfig
@@ -15,12 +19,16 @@ import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import io.ktor.server.websocket.*
 import io.ktor.websocket.*
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.*
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
@@ -43,7 +51,7 @@ import kotlin.math.abs
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 
-// --- CLOUD, AGORA, PAYNOW & NEON CONFIGURATION (READ FROM RENDER ENV VARS) ---
+// --- CLOUD, AGORA, PAYNOW, AI SCRIBE & NEON CONFIGURATION (READ FROM RENDER ENV VARS) ---
 val PUBLIC_BASE_URL: String = (System.getenv("PUBLIC_BASE_URL") ?: "https://fellowship-backend-1-j56v.onrender.com").trimEnd('/')
 val AGORA_APP_ID: String = System.getenv("AGORA_APP_ID") ?: "4754cb0871bb457086d719ddb5aa163c"
 val AGORA_APP_CERTIFICATE: String = System.getenv("AGORA_APP_CERTIFICATE") ?: "PASTE_YOUR_32_CHAR_PRIMARY_CERTIFICATE_HERE"
@@ -61,11 +69,17 @@ val DB_PASSWORD: String = System.getenv("DB_PASSWORD")?.trim().orEmpty()
 val ADMIN_USERNAME: String = System.getenv("ADMIN_USERNAME")?.trim().orEmpty().ifBlank { "mother" }
 val ADMIN_PASSWORD: String = System.getenv("ADMIN_PASSWORD")?.trim().orEmpty()
 
+// Optional AI Meeting Scribe (add GEMINI_API_KEY in Render Environment Group for spoken dialogue & summaries)
+val GEMINI_API_KEY: String = System.getenv("GEMINI_API_KEY")?.trim().orEmpty()
+val GEMINI_MODEL: String = System.getenv("GEMINI_MODEL")?.trim().orEmpty().ifBlank { "gemini-2.5-flash" }
+
 // Production cutover switches (set STARTING_LIQUIDITY_USD=0.0 and STARTING_POOL_MB=0.0 on Render when going live)
 val STARTING_LIQUIDITY_USD: Double = System.getenv("STARTING_LIQUIDITY_USD")?.toDoubleOrNull() ?: 10_000_000_000.00
 val STARTING_POOL_MB: Double = System.getenv("STARTING_POOL_MB")?.toDoubleOrNull() ?: 1024.0
 val EXECUTIVE_STARTING_LIQUIDITY_USD: Double = System.getenv("EXECUTIVE_STARTING_LIQUIDITY_USD")?.toDoubleOrNull() ?: 1_000_000_000_000.00
 val DEFAULT_TARIFF_PER_GB_USD: Double = System.getenv("DEFAULT_TARIFF_PER_GB_USD")?.toDoubleOrNull() ?: 1_000_000.00
+
+val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 fun isAutoTokenMintingEnabled(): Boolean {
     return AGORA_APP_CERTIFICATE.length == 32 &&
@@ -75,6 +89,8 @@ fun isAutoTokenMintingEnabled(): Boolean {
 fun isPaynowConfigured(): Boolean {
     return PAYNOW_INTEGRATION_ID.isNotBlank() && PAYNOW_INTEGRATION_KEY.isNotBlank()
 }
+
+fun isAiScribeConfigured(): Boolean = GEMINI_API_KEY.isNotBlank()
 
 fun nowCat(pattern: String): String {
     return SimpleDateFormat(pattern, Locale.US).apply {
@@ -178,6 +194,7 @@ object NeonDatabase {
                             host_email TEXT NOT NULL,
                             title TEXT NOT NULL,
                             scheduled_for TEXT NOT NULL,
+                            scheduled_at_epoch_ms BIGINT NOT NULL DEFAULT 0,
                             room_code TEXT NOT NULL,
                             room_mode TEXT NOT NULL DEFAULT 'INTERACTIVE',
                             status TEXT NOT NULL DEFAULT 'UPCOMING',
@@ -201,14 +218,25 @@ object NeonDatabase {
                             estimated_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
                             termination_reason TEXT NOT NULL DEFAULT '',
                             chat_transcript_json TEXT NOT NULL DEFAULT '[]',
+                            attendees_json TEXT NOT NULL DEFAULT '[]',
+                            executive_summary TEXT NOT NULL DEFAULT '',
+                            dialogue_transcript TEXT NOT NULL DEFAULT '',
+                            transcript_status TEXT NOT NULL DEFAULT 'NONE',
                             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                         )
                         """.trimIndent()
                     )
+
+                    // Safe schema migrations for existing Neon tables (preserves all existing rows)
+                    st.execute("ALTER TABLE scheduled_sessions ADD COLUMN IF NOT EXISTS scheduled_at_epoch_ms BIGINT NOT NULL DEFAULT 0")
+                    st.execute("ALTER TABLE session_archives ADD COLUMN IF NOT EXISTS attendees_json TEXT NOT NULL DEFAULT '[]'")
+                    st.execute("ALTER TABLE session_archives ADD COLUMN IF NOT EXISTS executive_summary TEXT NOT NULL DEFAULT ''")
+                    st.execute("ALTER TABLE session_archives ADD COLUMN IF NOT EXISTS dialogue_transcript TEXT NOT NULL DEFAULT ''")
+                    st.execute("ALTER TABLE session_archives ADD COLUMN IF NOT EXISTS transcript_status TEXT NOT NULL DEFAULT 'NONE'")
                 }
             }
             dataSource = ds
-            println("NEON DB: Connected and schema verified (including schedules & archives).")
+            println("NEON DB: Connected and schema verified (schedules, attendees & AI notes ready).")
         } catch (e: Exception) {
             System.err.println("NEON DB INIT FAILED — falling back to local JSON: ${e.message}")
             e.printStackTrace()
@@ -249,7 +277,7 @@ object NeonDatabase {
                     }
                 }
 
-                // 3. Load purchase logs, upcoming schedules, and archived sessions per host
+                // 3. Load purchase logs, chronologically sorted schedules, and archived sessions per host
                 for (acc in hostAccounts.values) {
                     conn.prepareStatement(
                         """
@@ -277,10 +305,11 @@ object NeonDatabase {
 
                     conn.prepareStatement(
                         """
-                        SELECT id, title, scheduled_for, room_code, room_mode, status, created_at
+                        SELECT id, title, scheduled_for, scheduled_at_epoch_ms, room_code, room_mode, status, created_at
                         FROM scheduled_sessions
                         WHERE host_email = ? AND status = 'UPCOMING'
-                        ORDER BY created_at DESC
+                        ORDER BY CASE WHEN scheduled_at_epoch_ms > 0 THEN scheduled_at_epoch_ms ELSE 9223372036854775807 END ASC,
+                                 created_at DESC
                         LIMIT 25
                         """.trimIndent()
                     ).use { ps ->
@@ -292,6 +321,7 @@ object NeonDatabase {
                                         id = rs.getString("id"),
                                         title = rs.getString("title"),
                                         scheduledFor = rs.getString("scheduled_for"),
+                                        scheduledAtEpochMs = rs.getLong("scheduled_at_epoch_ms"),
                                         roomCode = rs.getString("room_code"),
                                         roomMode = rs.getString("room_mode"),
                                         status = rs.getString("status"),
@@ -305,7 +335,8 @@ object NeonDatabase {
                     conn.prepareStatement(
                         """
                         SELECT id, title, room_code, room_mode, started_at, ended_at, duration_seconds,
-                               peak_guests, consumed_mb, estimated_cost_usd, termination_reason, chat_transcript_json
+                               peak_guests, consumed_mb, estimated_cost_usd, termination_reason,
+                               chat_transcript_json, attendees_json, executive_summary, dialogue_transcript, transcript_status
                         FROM session_archives
                         WHERE host_email = ?
                         ORDER BY created_at DESC
@@ -323,6 +354,14 @@ object NeonDatabase {
                                     )
                                 }.getOrDefault(emptyList())
 
+                                val attendeesJson = rs.getString("attendees_json").orEmpty()
+                                val attendeesList = runCatching {
+                                    persistenceJson.decodeFromString(
+                                        ListSerializer(String.serializer()),
+                                        attendeesJson
+                                    )
+                                }.getOrDefault(emptyList())
+
                                 acc.archivedSessions.add(
                                     SessionArchiveRecord(
                                         id = rs.getString("id"),
@@ -336,7 +375,11 @@ object NeonDatabase {
                                         consumedMb = rs.getDouble("consumed_mb"),
                                         estimatedCostUsd = rs.getDouble("estimated_cost_usd"),
                                         terminationReason = rs.getString("termination_reason"),
-                                        chatTranscript = messages
+                                        chatTranscript = messages,
+                                        attendees = attendeesList,
+                                        executiveSummary = rs.getString("executive_summary").orEmpty(),
+                                        dialogueTranscript = rs.getString("dialogue_transcript").orEmpty(),
+                                        transcriptStatus = rs.getString("transcript_status").orEmpty().ifBlank { "NONE" }
                                     )
                                 )
                             }
@@ -453,11 +496,12 @@ object NeonDatabase {
             ds.connection.use { conn ->
                 conn.prepareStatement(
                     """
-                    INSERT INTO scheduled_sessions (id, host_email, title, scheduled_for, room_code, room_mode, status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO scheduled_sessions (id, host_email, title, scheduled_for, scheduled_at_epoch_ms, room_code, room_mode, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (id) DO UPDATE SET
                         title = EXCLUDED.title,
                         scheduled_for = EXCLUDED.scheduled_for,
+                        scheduled_at_epoch_ms = EXCLUDED.scheduled_at_epoch_ms,
                         room_mode = EXCLUDED.room_mode,
                         status = EXCLUDED.status
                     """.trimIndent()
@@ -466,10 +510,11 @@ object NeonDatabase {
                     ps.setString(2, hostEmail)
                     ps.setString(3, session.title)
                     ps.setString(4, session.scheduledFor)
-                    ps.setString(5, session.roomCode)
-                    ps.setString(6, session.roomMode)
-                    ps.setString(7, session.status)
-                    ps.setString(8, session.createdAt)
+                    ps.setLong(5, session.scheduledAtEpochMs)
+                    ps.setString(6, session.roomCode)
+                    ps.setString(7, session.roomMode)
+                    ps.setString(8, session.status)
+                    ps.setString(9, session.createdAt)
                     ps.executeUpdate()
                 }
             }
@@ -499,15 +544,20 @@ object NeonDatabase {
                 ListSerializer(RoomChatMessage.serializer()),
                 archive.chatTranscript
             )
+            val attendeesJson = persistenceJson.encodeToString(
+                ListSerializer(String.serializer()),
+                archive.attendees
+            )
             ds.connection.use { conn ->
                 conn.prepareStatement(
                     """
                     INSERT INTO session_archives (
                         id, host_email, title, room_code, room_mode, started_at, ended_at,
                         duration_seconds, peak_guests, consumed_mb, estimated_cost_usd,
-                        termination_reason, chat_transcript_json
+                        termination_reason, chat_transcript_json, attendees_json,
+                        executive_summary, dialogue_transcript, transcript_status
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (id) DO NOTHING
                     """.trimIndent()
                 ).use { ps ->
@@ -524,11 +574,54 @@ object NeonDatabase {
                     ps.setDouble(11, archive.estimatedCostUsd)
                     ps.setString(12, archive.terminationReason)
                     ps.setString(13, transcriptJson)
+                    ps.setString(14, attendeesJson)
+                    ps.setString(15, archive.executiveSummary)
+                    ps.setString(16, archive.dialogueTranscript)
+                    ps.setString(17, archive.transcriptStatus)
                     ps.executeUpdate()
                 }
             }
         } catch (e: Exception) {
             System.err.println("NEON DB ARCHIVE INSERT ERROR: ${e.message}")
+        }
+    }
+
+    fun updateSessionArchiveNotes(
+        archiveId: String,
+        hostEmail: String,
+        attendees: List<String>,
+        executiveSummary: String,
+        dialogueTranscript: String,
+        transcriptStatus: String
+    ) {
+        val ds = dataSource ?: return
+        try {
+            val attendeesJson = persistenceJson.encodeToString(
+                ListSerializer(String.serializer()),
+                attendees
+            )
+            ds.connection.use { conn ->
+                conn.prepareStatement(
+                    """
+                    UPDATE session_archives
+                    SET attendees_json = ?,
+                        executive_summary = ?,
+                        dialogue_transcript = ?,
+                        transcript_status = ?
+                    WHERE id = ? AND host_email = ?
+                    """.trimIndent()
+                ).use { ps ->
+                    ps.setString(1, attendeesJson)
+                    ps.setString(2, executiveSummary)
+                    ps.setString(3, dialogueTranscript)
+                    ps.setString(4, transcriptStatus)
+                    ps.setString(5, archiveId)
+                    ps.setString(6, hostEmail)
+                    ps.executeUpdate()
+                }
+            }
+        } catch (e: Exception) {
+            System.err.println("NEON DB ARCHIVE NOTES UPDATE ERROR: ${e.message}")
         }
     }
 
@@ -588,10 +681,6 @@ object NeonDatabase {
         }
     }
 
-    /**
-     * Atomically marks a transaction credited=TRUE and adds amount_usd to host_accounts.liquidity_usd.
-     * Returns (hostEmail, creditedAmount, updatedLiquidityUsd) ONLY on the single winning call; null if already credited.
-     */
     fun tryCreditPaynowAtomically(reference: String, paynowRef: String): Triple<String, Double, Double>? {
         val ds = dataSource ?: return null
         try {
@@ -657,6 +746,190 @@ object NeonDatabase {
         } catch (e: Exception) {
             System.err.println("NEON DB ATOMIC CREDIT ERROR: ${e.message}")
             return null
+        }
+    }
+}
+
+// --- AI MEETING SCRIBE (SPOKEN DIALOGUE TRANSCRIPT + EXECUTIVE SUMMARY VIA GEMINI API) ---
+object GeminiMeetingScribe {
+    private fun buildFallbackNotes(
+        title: String,
+        attendees: List<String>,
+        speakerTimeline: String,
+        chatTranscript: List<RoomChatMessage>,
+        reason: String
+    ): Triple<String, String, String> {
+        val attendeeStr = if (attendees.isEmpty()) "Host only" else attendees.joinToString(", ")
+        val userMessages = chatTranscript.filter { it.role != "SYSTEM" }
+        val summary = buildString {
+            appendLine("• Session: $title")
+            appendLine("• Attendees: $attendeeStr")
+            appendLine("• Chat & Announcements Recorded: ${userMessages.size}")
+            if (speakerTimeline.isNotBlank()) {
+                appendLine("• Voice Activity: Active speaking turns captured.")
+            }
+            append("• Note: $reason")
+        }
+        val dialogue = buildString {
+            if (userMessages.isNotEmpty()) {
+                userMessages.forEach { msg ->
+                    val prefix = if (msg.role == "ANNOUNCE") "[ANNOUNCEMENT] ${msg.sender}" else msg.sender
+                    appendLine("$prefix: ${msg.text}")
+                }
+            }
+            if (speakerTimeline.isNotBlank()) {
+                if (isNotEmpty()) appendLine()
+                appendLine("--- VOICE ACTIVITY LOG ---")
+                append(speakerTimeline.take(3000))
+            }
+            if (isBlank()) {
+                append("No spoken audio or chat dialogue was captured for this session.")
+            }
+        }
+        return Triple(summary.trim(), dialogue.trim(), "FALLBACK")
+    }
+
+    suspend fun transcribeAndSummarize(
+        title: String,
+        companyName: String,
+        attendees: List<String>,
+        speakerTimeline: String,
+        chatTranscript: List<RoomChatMessage>,
+        audioBase64: String,
+        mimeType: String
+    ): Triple<String, String, String> = withContext(Dispatchers.IO) {
+        if (GEMINI_API_KEY.isBlank()) {
+            return@withContext buildFallbackNotes(
+                title = title,
+                attendees = attendees,
+                speakerTimeline = speakerTimeline,
+                chatTranscript = chatTranscript,
+                reason = "Add GEMINI_API_KEY in Render Environment Group to enable automatic spoken dialogue transcription."
+            )
+        }
+        if (audioBase64.isBlank()) {
+            return@withContext buildFallbackNotes(
+                title = title,
+                attendees = attendees,
+                speakerTimeline = speakerTimeline,
+                chatTranscript = chatTranscript,
+                reason = "No audio track was uploaded for this session."
+            )
+        }
+
+        val chatContext = chatTranscript
+            .filter { it.role != "SYSTEM" }
+            .joinToString("\n") { "[${it.timestamp}] ${it.sender}: ${it.text}" }
+            .ifBlank { "None" }
+
+        val promptText = """
+            You are an executive meeting secretary for the organization "$companyName".
+            Meeting Title: "$title"
+            Known Participants: ${if (attendees.isEmpty()) companyName else attendees.joinToString(", ")}
+            Timestamped Speaker Activity Log (from live voice channel):
+            ${speakerTimeline.ifBlank { "Not available — infer speakers as Host and Guest if distinct voices appear." }}
+            In-Room Written Chat Messages:
+            $chatContext
+
+            Listen carefully to the attached meeting audio recording and produce TWO sections using these EXACT headers:
+
+            ===SUMMARY===
+            Write 3 to 6 concise, professional bullet points summarizing the main topics discussed, key decisions made, and any action items or next steps.
+
+            ===DIALOGUE===
+            Write a clean, speaker-labeled dialogue transcript of what was spoken (using the real participant names from the speaker log wherever possible, e.g.:
+            Kupo: ...
+            $companyName: ...
+            ). Omit filler noise or silence. If no intelligible speech is present in the audio, state that clearly.
+        """.trimIndent()
+
+        try {
+            val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent?key=${URLEncoder.encode(GEMINI_API_KEY, "UTF-8")}"
+            val payload = buildJsonObject {
+                putJsonArray("contents") {
+                    addJsonObject {
+                        putJsonArray("parts") {
+                            addJsonObject { put("text", promptText) }
+                            addJsonObject {
+                                putJsonObject("inline_data") {
+                                    put("mime_type", mimeType.ifBlank { "audio/mp4" })
+                                    put("data", audioBase64)
+                                }
+                            }
+                        }
+                    }
+                }
+            }.toString()
+
+            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 30_000
+                readTimeout = 120_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            }
+            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val rawResp = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            conn.disconnect()
+
+            if (code !in 200..299) {
+                System.err.println("GEMINI SCRIBE HTTP $code: ${rawResp.take(400)}")
+                return@withContext buildFallbackNotes(
+                    title = title,
+                    attendees = attendees,
+                    speakerTimeline = speakerTimeline,
+                    chatTranscript = chatTranscript,
+                    reason = "AI transcription returned HTTP $code — check GEMINI_API_KEY / quota in Render."
+                )
+            }
+
+            val root = persistenceJson.parseToJsonElement(rawResp).jsonObject
+            val parts = root["candidates"]?.jsonArray?.firstOrNull()
+                ?.jsonObject?.get("content")?.jsonObject?.get("parts")?.jsonArray
+            val fullText = parts
+                ?.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
+                ?.joinToString("\n")
+                .orEmpty()
+                .trim()
+
+            if (fullText.isBlank()) {
+                return@withContext buildFallbackNotes(
+                    title = title,
+                    attendees = attendees,
+                    speakerTimeline = speakerTimeline,
+                    chatTranscript = chatTranscript,
+                    reason = "AI transcription returned an empty response."
+                )
+            }
+
+            val summaryPart: String
+            val dialoguePart: String
+            if (fullText.contains("===DIALOGUE===")) {
+                val split = fullText.split("===DIALOGUE===", limit = 2)
+                summaryPart = split[0].replace("===SUMMARY===", "").trim()
+                dialoguePart = split[1].trim()
+            } else {
+                summaryPart = fullText.replace("===SUMMARY===", "").trim()
+                dialoguePart = ""
+            }
+
+            Triple(
+                summaryPart.ifBlank { "Meeting completed." },
+                dialoguePart.ifBlank { "No intelligible spoken dialogue detected." },
+                "READY"
+            )
+        } catch (e: Exception) {
+            System.err.println("GEMINI SCRIBE ERROR: ${e.message}")
+            buildFallbackNotes(
+                title = title,
+                attendees = attendees,
+                speakerTimeline = speakerTimeline,
+                chatTranscript = chatTranscript,
+                reason = "AI transcription error: ${e.message}"
+            )
         }
     }
 }
@@ -884,6 +1157,13 @@ object AgoraTokenGenerator {
     }
 }
 
+// ============================================================
+// === END OF Main.kt — BATCH 1 OF 2 (PASTE BATCH 2 BELOW)  ===
+// ============================================================
+// ============================================================
+// === START OF Main.kt — BATCH 2 OF 2 (PASTE BELOW BATCH 1) ==
+// ============================================================
+
 // --- MULTI-TENANT MOTHER MAINFRAME STATE (NEON POSTGRES + JSON FALLBACK) ---
 val globalLock = Any()
 val diskLock = Any()
@@ -924,6 +1204,7 @@ data class ScheduledSessionRecord(
     val id: String,
     val title: String,
     val scheduledFor: String,
+    val scheduledAtEpochMs: Long = 0L,
     val roomCode: String,
     val roomMode: String = "INTERACTIVE",
     val status: String = "UPCOMING",
@@ -943,7 +1224,11 @@ data class SessionArchiveRecord(
     val consumedMb: Double,
     val estimatedCostUsd: Double,
     val terminationReason: String,
-    val chatTranscript: List<RoomChatMessage> = emptyList()
+    val chatTranscript: List<RoomChatMessage> = emptyList(),
+    val attendees: List<String> = emptyList(),
+    val executiveSummary: String = "",
+    val dialogueTranscript: String = "",
+    val transcriptStatus: String = "NONE" // "NONE", "PROCESSING", "READY", "FALLBACK"
 )
 
 @Serializable
@@ -1090,6 +1375,40 @@ suspend fun persistSessionArchive(hostEmail: String, archive: SessionArchiveReco
     }
 }
 
+suspend fun persistArchiveNotesUpdate(
+    archiveId: String,
+    hostEmail: String,
+    attendees: List<String>,
+    executiveSummary: String,
+    dialogueTranscript: String,
+    transcriptStatus: String
+) = withContext(Dispatchers.IO) {
+    if (NeonDatabase.isConnected) {
+        NeonDatabase.updateSessionArchiveNotes(
+            archiveId = archiveId,
+            hostEmail = hostEmail,
+            attendees = attendees,
+            executiveSummary = executiveSummary,
+            dialogueTranscript = dialogueTranscript,
+            transcriptStatus = transcriptStatus
+        )
+    } else {
+        saveLocalFallbackJson()
+    }
+}
+
+fun sortSchedulesChronologically(account: HostAccount) {
+    synchronized(account) {
+        val sorted = account.scheduledSessions.sortedWith(
+            compareBy<ScheduledSessionRecord> {
+                if (it.scheduledAtEpochMs > 0L) it.scheduledAtEpochMs else Long.MAX_VALUE
+            }.thenByDescending { it.createdAt }
+        )
+        account.scheduledSessions.clear()
+        account.scheduledSessions.addAll(sorted)
+    }
+}
+
 fun initializeMainframeStorage() {
     NeonDatabase.init()
 
@@ -1149,7 +1468,9 @@ fun initializeMainframeStorage() {
 
 data class RoomParticipant(
     val session: DefaultWebSocketServerSession,
-    val role: String // "HOST" or "GUEST"
+    val role: String, // "HOST" or "GUEST"
+    val displayName: String,
+    @Volatile var agoraUid: Int = 0
 )
 
 class SponsoredRoom(
@@ -1163,9 +1484,12 @@ class SponsoredRoom(
     val startedAtStr: String = nowCat("yyyy-MM-dd HH:mm"),
     @Volatile var isActive: Boolean = true,
     @Volatile var archived: Boolean = false,
+    @Volatile var archiveId: String = "",
     @Volatile var totalConsumedMb: Double = 0.0,
     @Volatile var peakGuests: Int = 0,
     val participants: CopyOnWriteArraySet<RoomParticipant> = CopyOnWriteArraySet(),
+    val attendeeNames: CopyOnWriteArraySet<String> = CopyOnWriteArraySet(),
+    val uidToName: ConcurrentHashMap<Int, String> = ConcurrentHashMap(),
     val chatLog: CopyOnWriteArrayList<RoomChatMessage> = CopyOnWriteArrayList()
 )
 
@@ -1231,6 +1555,7 @@ suspend fun openLiveRoomForHost(
         channelName = channelName,
         agoraToken = mintedToken
     )
+    room.attendeeNames.add("${account.companyName} (Host)")
     room.chatLog.add(
         RoomChatMessage(
             timestamp = nowCat("HH:mm"),
@@ -1410,6 +1735,20 @@ suspend fun broadcastRoomSync(room: SponsoredRoom) {
     }
 }
 
+suspend fun broadcastRoomRoster(room: SponsoredRoom) {
+    val serialized = room.uidToName.entries.joinToString(";") { (uid, name) ->
+        "$uid=${name.replace(";", " ").replace("=", "-")}"
+    }
+    val payload = "ROSTER:$serialized"
+    for (p in room.participants) {
+        try {
+            p.session.send(Frame.Text(payload))
+        } catch (_: Exception) {
+            room.participants.remove(p)
+        }
+    }
+}
+
 suspend fun broadcastRoomChat(room: SponsoredRoom, msg: RoomChatMessage) {
     room.chatLog.add(msg)
     if (room.chatLog.size > 200) {
@@ -1425,13 +1764,16 @@ suspend fun broadcastRoomChat(room: SponsoredRoom, msg: RoomChatMessage) {
     }
 }
 
-suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String) {
+suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String): String {
     val shouldArchive = synchronized(room) {
         room.isActive = false
         if (room.archived) {
             false
         } else {
             room.archived = true
+            if (room.archiveId.isBlank()) {
+                room.archiveId = "ARC-${System.currentTimeMillis()}-${Random.nextInt(100, 999)}"
+            }
             true
         }
     }
@@ -1459,7 +1801,7 @@ suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String) {
             )
         )
         val archive = SessionArchiveRecord(
-            id = "ARC-${System.currentTimeMillis()}-${Random.nextInt(100, 999)}",
+            id = room.archiveId,
             title = room.title,
             roomCode = room.code,
             roomMode = room.roomMode,
@@ -1470,7 +1812,11 @@ suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String) {
             consumedMb = room.totalConsumedMb,
             estimatedCostUsd = estimatedCostUsd,
             terminationReason = reason.replace("_", " "),
-            chatTranscript = room.chatLog.toList()
+            chatTranscript = room.chatLog.toList(),
+            attendees = room.attendeeNames.toList(),
+            executiveSummary = "",
+            dialogueTranscript = "",
+            transcriptStatus = "NONE"
         )
         account.archivedSessions.add(0, archive)
         while (account.archivedSessions.size > 50) {
@@ -1489,6 +1835,7 @@ suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String) {
     if (account != null) {
         pushStateToOrganization(account, "ROOM ${room.code} ARCHIVED: ${reason.replace("_", " ")}")
     }
+    return room.archiveId
 }
 
 suspend fun processReportedDataUsage(room: SponsoredRoom, deltaMb: Double) {
@@ -1520,6 +1867,15 @@ suspend fun processReportedDataUsage(room: SponsoredRoom, deltaMb: Double) {
             account,
             "ROOM ${room.code} LIVE • ${String.format(Locale.US, "%.2f", remainingNow)} MB SHIELD LEFT"
         )
+    }
+}
+
+fun replaceArchiveInMemory(account: HostAccount, updated: SessionArchiveRecord) {
+    synchronized(account) {
+        val idx = account.archivedSessions.indexOfFirst { it.id == updated.id }
+        if (idx >= 0) {
+            account.archivedSessions[idx] = updated
+        }
     }
 }
 
@@ -1657,6 +2013,74 @@ fun main() {
                     call.respond(HttpStatusCode.OK, account.archivedSessions.take(30))
                 }
 
+                // AI MEETING SCRIBE: UPLOAD HOST AUDIO + SPEAKER TIMELINE -> DIALOGUE & EXECUTIVE SUMMARY
+                post("/api/archives/upload-notes") {
+                    val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
+                    val req = call.receive<UploadArchiveNotesRequest>()
+
+                    val target = synchronized(account) {
+                        account.archivedSessions.firstOrNull {
+                            req.archiveId.isNotBlank() && it.id == req.archiveId
+                        } ?: account.archivedSessions.firstOrNull {
+                            req.roomCode.isNotBlank() && it.roomCode == req.roomCode
+                        }
+                    }
+
+                    if (target == null) {
+                        call.respond(HttpStatusCode.NotFound, MessageResponse("ARCHIVED SESSION NOT FOUND."))
+                        return@post
+                    }
+
+                    val mergedAttendees = (target.attendees + req.extraAttendees)
+                        .map { sanitizePipeField(it, 40) }
+                        .filter { it.isNotBlank() }
+                        .distinct()
+
+                    val processingRecord = target.copy(
+                        attendees = mergedAttendees,
+                        transcriptStatus = "PROCESSING"
+                    )
+                    replaceArchiveInMemory(account, processingRecord)
+                    persistArchiveNotesUpdate(
+                        archiveId = target.id,
+                        hostEmail = account.email,
+                        attendees = mergedAttendees,
+                        executiveSummary = target.executiveSummary,
+                        dialogueTranscript = target.dialogueTranscript,
+                        transcriptStatus = "PROCESSING"
+                    )
+                    pushStateToOrganization(account, "GENERATING AI NOTES FOR ${target.title}...")
+
+                    backgroundScope.launch {
+                        val (summary, dialogue, finalStatus) = GeminiMeetingScribe.transcribeAndSummarize(
+                            title = target.title,
+                            companyName = account.companyName,
+                            attendees = mergedAttendees,
+                            speakerTimeline = req.speakerTimeline,
+                            chatTranscript = target.chatTranscript,
+                            audioBase64 = req.audioBase64,
+                            mimeType = req.mimeType
+                        )
+                        val completed = processingRecord.copy(
+                            executiveSummary = summary,
+                            dialogueTranscript = dialogue,
+                            transcriptStatus = finalStatus
+                        )
+                        replaceArchiveInMemory(account, completed)
+                        persistArchiveNotesUpdate(
+                            archiveId = target.id,
+                            hostEmail = account.email,
+                            attendees = mergedAttendees,
+                            executiveSummary = summary,
+                            dialogueTranscript = dialogue,
+                            transcriptStatus = finalStatus
+                        )
+                        pushStateToOrganization(account, "SESSION NOTES READY: ${target.title}")
+                    }
+
+                    call.respond(HttpStatusCode.Accepted, MessageResponse("AUDIO RECEIVED • GENERATING SUMMARY & DIALOGUE"))
+                }
+
                 post("/api/host/topup") {
                     val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
                     var newLog: ServerPurchaseLog? = null
@@ -1706,12 +2130,12 @@ fun main() {
                     }
                 }
 
-                // SCHEDULE ENGINE: CREATE A RESERVED 6-DIGIT MEETING
+                // SCHEDULE ENGINE: CREATE A RESERVED 6-DIGIT MEETING WITH EXACT TIMESTAMP
                 post("/api/schedules/create") {
                     val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
                     val req = call.receive<CreateScheduleRequest>()
                     val cleanTitle = sanitizePipeField(req.title, 60)
-                    val cleanWhen = sanitizePipeField(req.scheduledFor, 40)
+                    val cleanWhen = sanitizePipeField(req.scheduledFor, 48)
                     if (cleanTitle.isBlank() || cleanWhen.isBlank()) {
                         call.respond(
                             HttpStatusCode.BadRequest,
@@ -1725,12 +2149,14 @@ fun main() {
                         id = "SCH-${System.currentTimeMillis()}-${Random.nextInt(100, 999)}",
                         title = cleanTitle.uppercase(Locale.US),
                         scheduledFor = cleanWhen,
+                        scheduledAtEpochMs = req.scheduledAtEpochMs.coerceAtLeast(0L),
                         roomCode = reservedCode,
                         roomMode = normalizeRoomMode(req.roomMode),
                         status = "UPCOMING",
                         createdAt = nowCat("yyyy-MM-dd HH:mm:ss")
                     )
                     account.scheduledSessions.add(0, record)
+                    sortSchedulesChronologically(account)
                     persistScheduledSession(account.email, record)
                     pushStateToOrganization(account, "SCHEDULED: ${record.title} (CODE ${record.roomCode})")
 
@@ -1985,10 +2411,17 @@ fun main() {
                     val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
                     val req = call.receive<CloseRoomRequest>()
                     val room = activeRooms[req.roomCode]
+                    var closedArchiveId = room?.archiveId.orEmpty()
                     if (room != null && room.isActive && room.hostEmail == account.email) {
-                        enforceRoomCutoff(room, "HOST_TERMINATED_SESSION")
+                        closedArchiveId = enforceRoomCutoff(room, "HOST_TERMINATED_SESSION")
                     }
-                    call.respond(HttpStatusCode.OK, MessageResponse("ROOM CLOSED & ARCHIVED"))
+                    call.respond(
+                        HttpStatusCode.OK,
+                        CloseRoomResponse(
+                            message = "ROOM CLOSED & ARCHIVED",
+                            archiveId = closedArchiveId
+                        )
+                    )
                 }
             }
 
@@ -2051,10 +2484,11 @@ fun main() {
                 call.respondText(html, ContentType.Text.Html)
             }
 
-            // 4. PUBLIC GUEST ROOM JOIN (SUPPORTS SCHEDULED PRE-JOIN STATUS & AUTO-TOKEN)
+            // 4. PUBLIC GUEST ROOM JOIN (NAMED GUESTS + SCHEDULED PRE-JOIN STATUS + AUTO-TOKEN)
             post("/api/rooms/join") {
                 val req = call.receive<JoinRoomRequest>()
                 val cleanCode = req.roomCode.trim()
+                val cleanGuestName = sanitizePipeField(req.guestName, 32)
                 val room = activeRooms[cleanCode]
                 val hostAccount = room?.let { hostAccounts[it.hostEmail] }
                 val poolAvailable = hostAccount?.let { synchronized(it) { it.dataPoolMb } } ?: 0.0
@@ -2107,6 +2541,9 @@ fun main() {
                         )
                     }
                     else -> {
+                        if (cleanGuestName.isNotBlank()) {
+                            room.attendeeNames.add(cleanGuestName)
+                        }
                         call.respond(
                             HttpStatusCode.OK,
                             JoinRoomResponse(
@@ -2159,10 +2596,11 @@ fun main() {
                 }
             }
 
-            // 6. LIVE ROOM METERING, IN-ROOM CHAT & CUTOFF ENFORCEMENT WEBSOCKET
+            // 6. LIVE ROOM METERING, NAMED ROSTER, IN-ROOM CHAT & CUTOFF ENFORCEMENT WEBSOCKET
             webSocket("/ws/room/{code}") {
                 val code = call.parameters["code"] ?: ""
                 val role = call.request.queryParameters["role"]?.uppercase() ?: "GUEST"
+                val rawName = call.request.queryParameters["name"].orEmpty()
                 val room = activeRooms[code]
                 val hostAccount = room?.let { hostAccounts[it.hostEmail] }
 
@@ -2178,8 +2616,19 @@ fun main() {
                     return@webSocket
                 }
 
-                val participant = RoomParticipant(session = this, role = role)
+                val displayName = sanitizePipeField(rawName, 32).ifBlank {
+                    if (role == "HOST") hostAccount.companyName else "GUEST"
+                }
+
+                val participant = RoomParticipant(
+                    session = this,
+                    role = role,
+                    displayName = displayName
+                )
                 room.participants.add(participant)
+                if (role == "GUEST") {
+                    room.attendeeNames.add(displayName)
+                }
 
                 // Replay existing room chat & announcements to the newly joined participant
                 for (past in room.chatLog) {
@@ -2187,7 +2636,19 @@ fun main() {
                         send(Frame.Text("CHAT_MSG:${past.timestamp}|${past.role}|${past.sender}|${past.text}"))
                     }
                 }
+                if (role == "GUEST") {
+                    broadcastRoomChat(
+                        room,
+                        RoomChatMessage(
+                            timestamp = nowCat("HH:mm"),
+                            role = "SYSTEM",
+                            sender = "MAINFRAME",
+                            text = "$displayName JOINED THE ROOM"
+                        )
+                    )
+                }
                 broadcastRoomSync(room)
+                broadcastRoomRoster(room)
 
                 try {
                     for (frame in incoming) {
@@ -2198,13 +2659,21 @@ fun main() {
                                     val deltaMb = text.removePrefix("USAGE:").toDoubleOrNull() ?: 0.0
                                     processReportedDataUsage(room, deltaMb)
                                 }
+                                text.startsWith("UID:") -> {
+                                    val uid = text.removePrefix("UID:").trim().toIntOrNull()
+                                    if (uid != null && uid > 0) {
+                                        participant.agoraUid = uid
+                                        room.uidToName[uid] = participant.displayName
+                                        broadcastRoomRoster(room)
+                                    }
+                                }
                                 text.startsWith("CHAT:") -> {
                                     val body = text.removePrefix("CHAT:")
                                     val parts = body.split("|", limit = 2)
-                                    val rawSender = if (parts.size == 2) parts[0] else role
+                                    val rawSender = if (parts.size == 2) parts[0] else participant.displayName
                                     val rawMsg = if (parts.size == 2) parts[1] else parts[0]
                                     val cleanSender = sanitizePipeField(rawSender, 28)
-                                        .ifBlank { if (role == "HOST") hostAccount.companyName else "GUEST" }
+                                        .ifBlank { participant.displayName }
                                     val cleanMsg = sanitizePipeField(rawMsg, 400)
                                     if (cleanMsg.isNotBlank()) {
                                         broadcastRoomChat(
@@ -2265,6 +2734,7 @@ fun main() {
                         AdminOverviewResponse(
                             autoMintEnabled = isAutoTokenMintingEnabled(),
                             paynowEnabled = isPaynowConfigured(),
+                            aiScribeEnabled = isAiScribeConfigured(),
                             dbMode = if (NeonDatabase.isConnected) "NEON POSTGRES" else "LOCAL JSON",
                             globalTariffPerGbUsd = globalTariffPerGbUsd,
                             connectedDevices = allConnectedDashboards.size,
@@ -2282,7 +2752,7 @@ fun main() {
                             <title>FELLOWSHIP • PRODUCER MOTHER COMMAND HOUSE</title>
                             <style>
                                 body { background: #04060A; color: #FFFFFF; font-family: Arial, sans-serif; display: flex; justify-content: center; padding: 36px 16px; margin: 0; }
-                                .card { background: #0A0F1A; border: 2px solid #00F0FF; border-radius: 24px; padding: 32px; width: 880px; max-width: 100%; box-shadow: 0 0 40px rgba(0, 240, 255, 0.2); }
+                                .card { background: #0A0F1A; border: 2px solid #00F0FF; border-radius: 24px; padding: 32px; width: 920px; max-width: 100%; box-shadow: 0 0 40px rgba(0, 240, 255, 0.2); }
                                 h1 { color: #00F0FF; font-size: 20px; letter-spacing: 4px; margin: 0 0 6px 0; }
                                 p { color: #8B9EB7; font-size: 11px; letter-spacing: 2px; margin: 0 0 22px 0; }
                                 .banner { background: #04060A; border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; padding: 14px 18px; margin-bottom: 22px; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
@@ -2304,6 +2774,7 @@ fun main() {
                                 <div class="banner">
                                     <div id="tokenEngineBadge">AGORA: LOADING...</div>
                                     <div id="paynowBadge">PAYNOW: LOADING...</div>
+                                    <div id="aiScribeBadge">AI SCRIBE: LOADING...</div>
                                     <div id="dbBadge">DB: LOADING...</div>
                                     <div id="countsBadge">ORGS: 0 | DEVICES: 0</div>
                                 </div>
@@ -2339,11 +2810,15 @@ fun main() {
                                         const pnBadge = data.paynowEnabled
                                             ? '<span style="color:#00E676;font-weight:bold">ARMED</span>'
                                             : '<span style="color:#FFB300;font-weight:bold">ADD ENV KEYS</span>';
+                                        const aiBadge = data.aiScribeEnabled
+                                            ? '<span style="color:#00E676;font-weight:bold">ARMED</span>'
+                                            : '<span style="color:#FFB300;font-weight:bold">ADD GEMINI_API_KEY</span>';
                                         const dbBadge = data.dbMode === 'NEON POSTGRES'
                                             ? '<span style="color:#00E676;font-weight:bold">NEON POSTGRES</span>'
                                             : '<span style="color:#FFB300;font-weight:bold">LOCAL JSON</span>';
                                         document.getElementById('tokenEngineBadge').innerHTML = 'AGORA: ' + badge;
                                         document.getElementById('paynowBadge').innerHTML = 'PAYNOW: ' + pnBadge;
+                                        document.getElementById('aiScribeBadge').innerHTML = 'AI SCRIBE: ' + aiBadge;
                                         document.getElementById('dbBadge').innerHTML = 'DB: ' + dbBadge;
                                         document.getElementById('countsBadge').innerHTML =
                                             'ORGS: <b style="color:#00F0FF">' + data.organizations.length +
@@ -2461,6 +2936,7 @@ data class CreateRoomRequest(
 data class CreateScheduleRequest(
     val title: String,
     val scheduledFor: String,
+    val scheduledAtEpochMs: Long = 0L,
     val roomMode: String = "INTERACTIVE"
 )
 
@@ -2474,6 +2950,16 @@ data class ScheduleActionResponse(
     val success: Boolean,
     val session: ScheduledSessionRecord? = null,
     val message: String = ""
+)
+
+@Serializable
+data class UploadArchiveNotesRequest(
+    val archiveId: String = "",
+    val roomCode: String = "",
+    val speakerTimeline: String = "",
+    val audioBase64: String = "",
+    val mimeType: String = "audio/mp4",
+    val extraAttendees: List<String> = emptyList()
 )
 
 @Serializable
@@ -2527,7 +3013,11 @@ data class CreateRoomResponse(
     val roomMode: String = "INTERACTIVE"
 )
 
-@Serializable data class JoinRoomRequest(val roomCode: String)
+@Serializable
+data class JoinRoomRequest(
+    val roomCode: String,
+    val guestName: String = ""
+)
 
 @Serializable
 data class JoinRoomResponse(
@@ -2544,6 +3034,12 @@ data class JoinRoomResponse(
 @Serializable data class CloseRoomRequest(val roomCode: String)
 
 @Serializable
+data class CloseRoomResponse(
+    val message: String,
+    val archiveId: String = ""
+)
+
+@Serializable
 data class AdminOrgOverview(
     val companyName: String,
     val email: String,
@@ -2557,8 +3053,13 @@ data class AdminOrgOverview(
 data class AdminOverviewResponse(
     val autoMintEnabled: Boolean,
     val paynowEnabled: Boolean,
+    val aiScribeEnabled: Boolean = false,
     val dbMode: String,
     val globalTariffPerGbUsd: Double,
     val connectedDevices: Int,
     val organizations: List<AdminOrgOverview>
 )
+
+// ============================================================
+// === END OF Main.kt — BATCH 2 OF 2 (COMPLETE Main.kt)     ===
+// ============================================================
