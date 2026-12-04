@@ -46,8 +46,11 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.zip.Deflater
 import javax.crypto.Mac
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
+import kotlin.math.roundToLong
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 
@@ -69,7 +72,7 @@ val DB_PASSWORD: String = System.getenv("DB_PASSWORD")?.trim().orEmpty()
 val ADMIN_USERNAME: String = System.getenv("ADMIN_USERNAME")?.trim().orEmpty().ifBlank { "mother" }
 val ADMIN_PASSWORD: String = System.getenv("ADMIN_PASSWORD")?.trim().orEmpty()
 
-// Optional AI Meeting Scribe (add GEMINI_API_KEY in Render Environment Group for spoken dialogue & summaries)
+// AI Meeting Scribe (GEMINI_API_KEY in Render Environment Group)
 val GEMINI_API_KEY: String = System.getenv("GEMINI_API_KEY")?.trim().orEmpty()
 val GEMINI_MODEL: String = System.getenv("GEMINI_MODEL")?.trim().orEmpty().ifBlank { "gemini-2.5-flash" }
 
@@ -108,6 +111,92 @@ fun sanitizePipeField(raw: String, maxLen: Int): String {
 
 fun normalizeRoomMode(raw: String): String {
     return if (raw.trim().equals("BROADCAST", ignoreCase = true)) "BROADCAST" else "INTERACTIVE"
+}
+
+// --- PHASE 1 PUSH 2: SALTED PASSWORD HASHER (PBKDF2-HMAC-SHA256, 120K ITERATIONS) ---
+object PasswordHasher {
+    private const val ALGORITHM = "PBKDF2WithHmacSHA256"
+    private const val PREFIX = "pbkdf2_sha256"
+    private const val ITERATIONS = 120_000
+    private const val SALT_BYTES = 16
+    private const val KEY_LENGTH_BITS = 256
+    private val secureRandom = SecureRandom()
+
+    fun isHashed(stored: String): Boolean = stored.startsWith("$PREFIX$")
+
+    fun hash(rawPassword: String): String {
+        val salt = ByteArray(SALT_BYTES).also { secureRandom.nextBytes(it) }
+        val spec = PBEKeySpec(rawPassword.toCharArray(), salt, ITERATIONS, KEY_LENGTH_BITS)
+        val derived = SecretKeyFactory.getInstance(ALGORITHM).generateSecret(spec).encoded
+        spec.clearPassword()
+        val saltB64 = Base64.getEncoder().encodeToString(salt)
+        val hashB64 = Base64.getEncoder().encodeToString(derived)
+        return "$PREFIX$$ITERATIONS$$saltB64$$hashB64"
+    }
+
+    fun verify(rawPassword: String, stored: String): Boolean {
+        if (!isHashed(stored)) {
+            // Backward-compatible constant-time check for pre-migration accounts
+            return MessageDigest.isEqual(
+                rawPassword.toByteArray(Charsets.UTF_8),
+                stored.toByteArray(Charsets.UTF_8)
+            )
+        }
+        val parts = stored.split("$")
+        if (parts.size != 4) return false
+        val iterations = parts[1].toIntOrNull() ?: return false
+        val salt = runCatching { Base64.getDecoder().decode(parts[2]) }.getOrNull() ?: return false
+        val expected = runCatching { Base64.getDecoder().decode(parts[3]) }.getOrNull() ?: return false
+
+        val spec = PBEKeySpec(rawPassword.toCharArray(), salt, iterations, expected.size * 8)
+        val actual = SecretKeyFactory.getInstance(ALGORITHM).generateSecret(spec).encoded
+        spec.clearPassword()
+        return MessageDigest.isEqual(actual, expected)
+    }
+}
+
+// --- PHASE 1 PUSH 2: SLIDING-WINDOW RATE LIMITER (BRUTE-FORCE & CODE-GUESS PROTECTION) ---
+object SlidingWindowRateLimiter {
+    private val buckets = ConcurrentHashMap<String, MutableList<Long>>()
+
+    /**
+     * Returns 0L if allowed, or retryAfterSeconds (> 0) if the caller exceeded the limit.
+     */
+    fun checkAndRecord(key: String, maxRequests: Int, windowMs: Long): Long {
+        val now = System.currentTimeMillis()
+        if (buckets.size > 5000) {
+            // Opportunistic cleanup to keep memory flat
+            buckets.entries.removeIf { (_, list) ->
+                synchronized(list) {
+                    list.removeIf { now - it > 3_600_000L }
+                    list.isEmpty()
+                }
+            }
+        }
+        val timestamps = buckets.computeIfAbsent(key) { mutableListOf() }
+        synchronized(timestamps) {
+            val cutoff = now - windowMs
+            timestamps.removeIf { it < cutoff }
+            if (timestamps.size >= maxRequests) {
+                val oldest = timestamps.firstOrNull() ?: now
+                val waitMs = (oldest + windowMs - now).coerceAtLeast(1_000L)
+                return ((waitMs + 999L) / 1000L)
+            }
+            timestamps.add(now)
+            return 0L
+        }
+    }
+}
+
+fun ApplicationCall.clientIpAddress(): String {
+    val forwarded = request.headers["X-Forwarded-For"]
+        ?.split(",")
+        ?.firstOrNull()
+        ?.trim()
+    if (!forwarded.isNullOrBlank()) return forwarded
+    val realIp = request.headers["X-Real-IP"]?.trim()
+    if (!realIp.isNullOrBlank()) return realIp
+    return request.local.remoteHost
 }
 
 // --- NEON POSTGRESQL PERSISTENCE ENGINE (HIKARICP + ATOMIC SETTLEMENT + SCHEDULES + ARCHIVES) ---
@@ -236,7 +325,7 @@ object NeonDatabase {
                 }
             }
             dataSource = ds
-            println("NEON DB: Connected and schema verified (schedules, attendees & AI notes ready).")
+            println("NEON DB: Connected and schema verified (security, schedules, attendees & AI notes ready).")
         } catch (e: Exception) {
             System.err.println("NEON DB INIT FAILED — falling back to local JSON: ${e.message}")
             e.printStackTrace()
@@ -1181,7 +1270,7 @@ val stateBackupFile = File("fellowship_state.json")
 class HostAccount(
     val email: String,
     val companyName: String,
-    val password: String,
+    @Volatile var password: String,
     @Volatile var liquidityUsd: Double = EXECUTIVE_STARTING_LIQUIDITY_USD,
     @Volatile var dataPoolMb: Double = STARTING_POOL_MB,
     @Volatile var activeRoomCode: String? = null,
@@ -1309,12 +1398,14 @@ fun saveLocalFallbackJson() {
 suspend fun persistAccount(account: HostAccount) = withContext(Dispatchers.IO) {
     val liq: Double
     val pool: Double
+    val pass: String
     synchronized(account) {
         liq = account.liquidityUsd
         pool = account.dataPoolMb
+        pass = account.password
     }
     if (NeonDatabase.isConnected) {
-        NeonDatabase.upsertHostAccount(account.email, account.companyName, account.password, liq, pool)
+        NeonDatabase.upsertHostAccount(account.email, account.companyName, pass, liq, pool)
     } else {
         saveLocalFallbackJson()
     }
@@ -1323,12 +1414,14 @@ suspend fun persistAccount(account: HostAccount) = withContext(Dispatchers.IO) {
 suspend fun persistAccountWithLog(account: HostAccount, log: ServerPurchaseLog) = withContext(Dispatchers.IO) {
     val liq: Double
     val pool: Double
+    val pass: String
     synchronized(account) {
         liq = account.liquidityUsd
         pool = account.dataPoolMb
+        pass = account.password
     }
     if (NeonDatabase.isConnected) {
-        NeonDatabase.upsertHostAccount(account.email, account.companyName, account.password, liq, pool)
+        NeonDatabase.upsertHostAccount(account.email, account.companyName, pass, liq, pool)
         NeonDatabase.insertPurchaseLog(account.email, log)
     } else {
         saveLocalFallbackJson()
@@ -1440,13 +1533,13 @@ fun initializeMainframeStorage() {
         }
     }
 
-    // Ensure default executive account always exists in both memory and Neon
+    // Ensure default executive account always exists (hashed with PBKDF2-HMAC-SHA256)
     val defaultEmail = "host@fellowship.com"
     if (!hostAccounts.containsKey(defaultEmail)) {
         val defaultAcc = HostAccount(
             email = defaultEmail,
             companyName = "FELLOWSHIP HQ",
-            password = "vault2026",
+            password = PasswordHasher.hash("vault2026"),
             liquidityUsd = EXECUTIVE_STARTING_LIQUIDITY_USD,
             dataPoolMb = STARTING_POOL_MB
         )
@@ -1942,8 +2035,19 @@ fun main() {
                 call.respond(HttpStatusCode.OK, MessageResponse("FELLOWSHIP MOTHER MAINFRAME ONLINE"))
             }
 
-            // 1. MULTI-TENANT ORGANIZATION REGISTRATION
+            // 1. MULTI-TENANT ORGANIZATION REGISTRATION (RATE LIMITED + PBKDF2 HASHED)
             post("/register") {
+                val ip = call.clientIpAddress()
+                val retryAfterSec = SlidingWindowRateLimiter.checkAndRecord("register:$ip", 5, 3_600_000L)
+                if (retryAfterSec > 0L) {
+                    call.response.header(HttpHeaders.RetryAfter, retryAfterSec.toString())
+                    call.respond(
+                        HttpStatusCode.TooManyRequests,
+                        MessageResponse("TOO MANY REGISTRATION ATTEMPTS. TRY AGAIN IN ${retryAfterSec}S.")
+                    )
+                    return@post
+                }
+
                 val req = call.receive<RegisterRequest>()
                 val email = req.email.trim().lowercase(Locale.US)
                 val company = req.companyName.trim().uppercase(Locale.US).ifBlank { "ORGANIZATION" }
@@ -1958,10 +2062,11 @@ fun main() {
                     return@post
                 }
 
+                val hashedPassword = withContext(Dispatchers.Default) { PasswordHasher.hash(password) }
                 val newAcc = HostAccount(
                     email = email,
                     companyName = company,
-                    password = password,
+                    password = hashedPassword,
                     liquidityUsd = STARTING_LIQUIDITY_USD,
                     dataPoolMb = STARTING_POOL_MB
                 )
@@ -1970,12 +2075,42 @@ fun main() {
                 call.respond(HttpStatusCode.OK, MessageResponse("ORGANIZATION REGISTERED: $company"))
             }
 
-            // 2. MULTI-TENANT HOST AUTHENTICATION
+            // 2. MULTI-TENANT HOST AUTHENTICATION (RATE LIMITED + PBKDF2 VERIFY & AUTO-MIGRATE)
             post("/login") {
+                val ip = call.clientIpAddress()
+                val retryAfterSec = SlidingWindowRateLimiter.checkAndRecord("login:$ip", 10, 900_000L)
+                if (retryAfterSec > 0L) {
+                    call.response.header(HttpHeaders.RetryAfter, retryAfterSec.toString())
+                    call.respond(
+                        HttpStatusCode.TooManyRequests,
+                        MessageResponse("TOO MANY LOGIN ATTEMPTS. WAIT ${retryAfterSec}S AND RETRY.")
+                    )
+                    return@post
+                }
+
                 val credentials = call.receive<LoginRequest>()
                 val email = credentials.email.trim().lowercase(Locale.US)
                 val account = hostAccounts[email]
-                if (account != null && account.password == credentials.password) {
+                val passwordValid = if (account != null) {
+                    withContext(Dispatchers.Default) {
+                        PasswordHasher.verify(credentials.password, account.password)
+                    }
+                } else {
+                    false
+                }
+
+                if (account != null && passwordValid) {
+                    // Seamlessly upgrade legacy plaintext passwords in Neon on first login
+                    if (!PasswordHasher.isHashed(account.password)) {
+                        val upgradedHash = withContext(Dispatchers.Default) {
+                            PasswordHasher.hash(credentials.password)
+                        }
+                        synchronized(account) {
+                            account.password = upgradedHash
+                        }
+                        persistAccount(account)
+                    }
+
                     val token = JWT.create()
                         .withAudience(jwtAudience)
                         .withIssuer(jwtIssuer)
@@ -2081,20 +2216,33 @@ fun main() {
                     call.respond(HttpStatusCode.Accepted, MessageResponse("AUDIO RECEIVED • GENERATING SUMMARY & DIALOGUE"))
                 }
 
+                // BULK DATA POOL ALLOCATOR (SUPPORTS 0.5 GB UP TO 10,000 GB IN ONE ATOMIC DEBIT)
                 post("/api/host/topup") {
                     val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
+                    val req = runCatching { call.receive<TopUpPoolRequest>() }.getOrDefault(TopUpPoolRequest())
+                    val gbToAdd = (req.gbToAdd * 100.0).roundToLong() / 100.0
+
+                    if (!gbToAdd.isFinite() || gbToAdd < 0.5 || gbToAdd > 10_000.0) {
+                        call.respond(
+                            HttpStatusCode.BadRequest,
+                            MessageResponse("ENTER BETWEEN 0.50 GB AND 10,000 GB PER ALLOCATION.")
+                        )
+                        return@post
+                    }
+
                     var newLog: ServerPurchaseLog? = null
-                    var rateUsed = 0.0
+                    var totalCostUsd = 0.0
                     synchronized(account) {
-                        rateUsed = globalTariffPerGbUsd
-                        if (account.liquidityUsd >= rateUsed) {
-                            account.liquidityUsd -= rateUsed
-                            account.dataPoolMb += 1024.0
+                        val rateUsed = globalTariffPerGbUsd
+                        totalCostUsd = (gbToAdd * rateUsed * 100.0).roundToLong() / 100.0
+                        if (account.liquidityUsd >= totalCostUsd) {
+                            account.liquidityUsd = ((account.liquidityUsd - totalCostUsd) * 100.0).roundToLong() / 100.0
+                            account.dataPoolMb += gbToAdd * 1024.0
                             val now = nowCat("HH:mm:ss")
                             val log = ServerPurchaseLog(
                                 timestamp = now,
-                                gbAdded = 1.0,
-                                costDeductedUsd = rateUsed,
+                                gbAdded = gbToAdd,
+                                costDeductedUsd = totalCostUsd,
                                 remainingLiquidityUsd = account.liquidityUsd
                             )
                             account.purchaseHistory.add(0, log)
@@ -2105,8 +2253,9 @@ fun main() {
                     val confirmedLog = newLog
                     if (confirmedLog != null) {
                         persistAccountWithLog(account, confirmedLog)
-                        val rateStr = String.format(Locale.US, "%,.2f", rateUsed)
-                        pushStateToOrganization(account, "POOL TOP-UP: +1.00 GB (-$$rateStr)")
+                        val gbStr = String.format(Locale.US, "%.2f", gbToAdd)
+                        val costStr = String.format(Locale.US, "%,.2f", totalCostUsd)
+                        pushStateToOrganization(account, "POOL ALLOCATED: +$gbStr GB (-$$costStr)")
                         account.activeRoomCode?.let { code ->
                             activeRooms[code]?.let { room ->
                                 broadcastRoomSync(room)
@@ -2116,16 +2265,18 @@ fun main() {
                                         timestamp = nowCat("HH:mm"),
                                         role = "SYSTEM",
                                         sender = "MAINFRAME",
-                                        text = "HOST INJECTED +1.00 GB TO DATA SHIELD"
+                                        text = "HOST INJECTED +$gbStr GB TO DATA SHIELD"
                                     )
                                 )
                             }
                         }
                         call.respond(HttpStatusCode.OK, buildHostStateResponse(account))
                     } else {
+                        val gbStr = String.format(Locale.US, "%.2f", gbToAdd)
+                        val costStr = String.format(Locale.US, "%,.2f", totalCostUsd)
                         call.respond(
                             HttpStatusCode.PaymentRequired,
-                            MessageResponse("INSUFFICIENT VAULT LIQUIDITY FOR 1 GB TARIFF.")
+                            MessageResponse("INSUFFICIENT VAULT LIQUIDITY: $gbStr GB REQUIRES $$costStr USD.")
                         )
                     }
                 }
@@ -2184,7 +2335,7 @@ fun main() {
                     if (poolAvailable <= 0.0) {
                         call.respond(
                             HttpStatusCode.PaymentRequired,
-                            MessageResponse("HOST DATA SHIELD DEPLETED. ADD +1 GB POOL FIRST.")
+                            MessageResponse("HOST DATA SHIELD DEPLETED. ALLOCATE DATA POOL FIRST.")
                         )
                         return@post
                     }
@@ -2381,7 +2532,7 @@ fun main() {
                     if (poolAvailable <= 0.0) {
                         call.respond(
                             HttpStatusCode.PaymentRequired,
-                            MessageResponse("HOST DATA SHIELD DEPLETED. ADD +1 GB POOL FIRST.")
+                            MessageResponse("HOST DATA SHIELD DEPLETED. ALLOCATE DATA POOL FIRST.")
                         )
                         return@post
                     }
@@ -2484,8 +2635,26 @@ fun main() {
                 call.respondText(html, ContentType.Text.Html)
             }
 
-            // 4. PUBLIC GUEST ROOM JOIN (NAMED GUESTS + SCHEDULED PRE-JOIN STATUS + AUTO-TOKEN)
+            // 4. PUBLIC GUEST ROOM JOIN (RATE LIMITED + NAMED GUESTS + SCHEDULED PRE-JOIN STATUS)
             post("/api/rooms/join") {
+                val ip = call.clientIpAddress()
+                val retryAfterSec = SlidingWindowRateLimiter.checkAndRecord("join:$ip", 20, 300_000L)
+                if (retryAfterSec > 0L) {
+                    call.response.header(HttpHeaders.RetryAfter, retryAfterSec.toString())
+                    call.respond(
+                        HttpStatusCode.TooManyRequests,
+                        JoinRoomResponse(
+                            allowed = false,
+                            channelName = "",
+                            agoraToken = "",
+                            hostDataPoolMb = 0.0,
+                            hostCompany = "",
+                            message = "TOO MANY ROOM CODE ATTEMPTS. WAIT ${retryAfterSec}S AND TRY AGAIN."
+                        )
+                    )
+                    return@post
+                }
+
                 val req = call.receive<JoinRoomRequest>()
                 val cleanCode = req.roomCode.trim()
                 val cleanGuestName = sanitizePipeField(req.guestName, 32)
@@ -2735,6 +2904,7 @@ fun main() {
                             autoMintEnabled = isAutoTokenMintingEnabled(),
                             paynowEnabled = isPaynowConfigured(),
                             aiScribeEnabled = isAiScribeConfigured(),
+                            securityHardened = true,
                             dbMode = if (NeonDatabase.isConnected) "NEON POSTGRES" else "LOCAL JSON",
                             globalTariffPerGbUsd = globalTariffPerGbUsd,
                             connectedDevices = allConnectedDashboards.size,
@@ -2752,7 +2922,7 @@ fun main() {
                             <title>FELLOWSHIP • PRODUCER MOTHER COMMAND HOUSE</title>
                             <style>
                                 body { background: #04060A; color: #FFFFFF; font-family: Arial, sans-serif; display: flex; justify-content: center; padding: 36px 16px; margin: 0; }
-                                .card { background: #0A0F1A; border: 2px solid #00F0FF; border-radius: 24px; padding: 32px; width: 920px; max-width: 100%; box-shadow: 0 0 40px rgba(0, 240, 255, 0.2); }
+                                .card { background: #0A0F1A; border: 2px solid #00F0FF; border-radius: 24px; padding: 32px; width: 960px; max-width: 100%; box-shadow: 0 0 40px rgba(0, 240, 255, 0.2); }
                                 h1 { color: #00F0FF; font-size: 20px; letter-spacing: 4px; margin: 0 0 6px 0; }
                                 p { color: #8B9EB7; font-size: 11px; letter-spacing: 2px; margin: 0 0 22px 0; }
                                 .banner { background: #04060A; border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; padding: 14px 18px; margin-bottom: 22px; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
@@ -2770,11 +2940,12 @@ fun main() {
                         <body>
                             <div class="card">
                                 <h1>MOTHER COMMAND HOUSE</h1>
-                                <p>GLOBAL PRODUCER CONTROL • PASSWORD PROTECTED • AUTO-UPDATING (4S)</p>
+                                <p>GLOBAL PRODUCER CONTROL • PASSWORD PROTECTED • PBKDF2 + RATE-LIMITED</p>
                                 <div class="banner">
                                     <div id="tokenEngineBadge">AGORA: LOADING...</div>
                                     <div id="paynowBadge">PAYNOW: LOADING...</div>
                                     <div id="aiScribeBadge">AI SCRIBE: LOADING...</div>
+                                    <div id="secBadge">SECURITY: LOADING...</div>
                                     <div id="dbBadge">DB: LOADING...</div>
                                     <div id="countsBadge">ORGS: 0 | DEVICES: 0</div>
                                 </div>
@@ -2813,12 +2984,16 @@ fun main() {
                                         const aiBadge = data.aiScribeEnabled
                                             ? '<span style="color:#00E676;font-weight:bold">ARMED</span>'
                                             : '<span style="color:#FFB300;font-weight:bold">ADD GEMINI_API_KEY</span>';
+                                        const secBadge = data.securityHardened
+                                            ? '<span style="color:#00E676;font-weight:bold">PBKDF2 + RATE LIMIT</span>'
+                                            : '<span style="color:#FFB300;font-weight:bold">BASIC</span>';
                                         const dbBadge = data.dbMode === 'NEON POSTGRES'
                                             ? '<span style="color:#00E676;font-weight:bold">NEON POSTGRES</span>'
                                             : '<span style="color:#FFB300;font-weight:bold">LOCAL JSON</span>';
                                         document.getElementById('tokenEngineBadge').innerHTML = 'AGORA: ' + badge;
                                         document.getElementById('paynowBadge').innerHTML = 'PAYNOW: ' + pnBadge;
                                         document.getElementById('aiScribeBadge').innerHTML = 'AI SCRIBE: ' + aiBadge;
+                                        document.getElementById('secBadge').innerHTML = 'SECURITY: ' + secBadge;
                                         document.getElementById('dbBadge').innerHTML = 'DB: ' + dbBadge;
                                         document.getElementById('countsBadge').innerHTML =
                                             'ORGS: <b style="color:#00F0FF">' + data.organizations.length +
@@ -2925,6 +3100,11 @@ fun main() {
 @Serializable data class BalanceResponse(val balance: String)
 @Serializable data class TariffRequest(val pricePerGb: Double)
 @Serializable data class DrainOrgRequest(val email: String)
+
+@Serializable
+data class TopUpPoolRequest(
+    val gbToAdd: Double = 1.0
+)
 
 @Serializable
 data class CreateRoomRequest(
@@ -3054,6 +3234,7 @@ data class AdminOverviewResponse(
     val autoMintEnabled: Boolean,
     val paynowEnabled: Boolean,
     val aiScribeEnabled: Boolean = false,
+    val securityHardened: Boolean = true,
     val dbMode: String,
     val globalTariffPerGbUsd: Double,
     val connectedDevices: Int,
