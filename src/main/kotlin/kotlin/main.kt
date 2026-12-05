@@ -72,9 +72,9 @@ val DB_PASSWORD: String = System.getenv("DB_PASSWORD")?.trim().orEmpty()
 val ADMIN_USERNAME: String = System.getenv("ADMIN_USERNAME")?.trim().orEmpty().ifBlank { "mother" }
 val ADMIN_PASSWORD: String = System.getenv("ADMIN_PASSWORD")?.trim().orEmpty()
 
-// AI Meeting Scribe (GEMINI_API_KEY in Render Environment Group)
+// AI Meeting Scribe (GEMINI_API_KEY & optional GEMINI_MODEL in Render Environment Group)
 val GEMINI_API_KEY: String = System.getenv("GEMINI_API_KEY")?.trim().orEmpty()
-val GEMINI_MODEL: String = System.getenv("GEMINI_MODEL")?.trim().orEmpty().ifBlank { "gemini-2.5-flash" }
+val GEMINI_MODEL: String = System.getenv("GEMINI_MODEL")?.trim().orEmpty().ifBlank { "gemini-3.8-flash" }
 
 // Production cutover switches (set STARTING_LIQUIDITY_USD=0.0 and STARTING_POOL_MB=0.0 on Render when going live)
 val STARTING_LIQUIDITY_USD: Double = System.getenv("STARTING_LIQUIDITY_USD")?.toDoubleOrNull() ?: 10_000_000_000.00
@@ -111,6 +111,20 @@ fun sanitizePipeField(raw: String, maxLen: Int): String {
 
 fun normalizeRoomMode(raw: String): String {
     return if (raw.trim().equals("BROADCAST", ignoreCase = true)) "BROADCAST" else "INTERACTIVE"
+}
+
+// Prevents duplicate Host entries (e.g. "FELLOWSHIP HQ (Host)" + "FELLOWSHIP HQ") in archived dossiers
+fun mergeDeduplicatedAttendees(existing: List<String>, extras: List<String>): List<String> {
+    val result = mutableListOf<String>()
+    val seen = mutableSetOf<String>()
+    for (raw in existing + extras) {
+        val clean = sanitizePipeField(raw, 40)
+        val key = clean.removeSuffix(" (Host)").trim().lowercase(Locale.US)
+        if (clean.isNotBlank() && key.isNotBlank() && seen.add(key)) {
+            result.add(clean)
+        }
+    }
+    return result
 }
 
 // --- PHASE 1 PUSH 2: SALTED PASSWORD HASHER (PBKDF2-HMAC-SHA256, 120K ITERATIONS) ---
@@ -325,7 +339,7 @@ object NeonDatabase {
                 }
             }
             dataSource = ds
-            println("NEON DB: Connected and schema verified (security, schedules, attendees & AI notes ready).")
+            println("NEON DB: Connected and schema verified (security, moderation, schedules, attendees & AI notes ready).")
         } catch (e: Exception) {
             System.err.println("NEON DB INIT FAILED — falling back to local JSON: ${e.message}")
             e.printStackTrace()
@@ -465,7 +479,7 @@ object NeonDatabase {
                                         estimatedCostUsd = rs.getDouble("estimated_cost_usd"),
                                         terminationReason = rs.getString("termination_reason"),
                                         chatTranscript = messages,
-                                        attendees = attendeesList,
+                                        attendees = mergeDeduplicatedAttendees(attendeesList, emptyList()),
                                         executiveSummary = rs.getString("executive_summary").orEmpty(),
                                         dialogueTranscript = rs.getString("dialogue_transcript").orEmpty(),
                                         transcriptStatus = rs.getString("transcript_status").orEmpty().ifBlank { "NONE" }
@@ -635,7 +649,7 @@ object NeonDatabase {
             )
             val attendeesJson = persistenceJson.encodeToString(
                 ListSerializer(String.serializer()),
-                archive.attendees
+                mergeDeduplicatedAttendees(archive.attendees, emptyList())
             )
             ds.connection.use { conn ->
                 conn.prepareStatement(
@@ -687,7 +701,7 @@ object NeonDatabase {
         try {
             val attendeesJson = persistenceJson.encodeToString(
                 ListSerializer(String.serializer()),
-                attendees
+                mergeDeduplicatedAttendees(attendees, emptyList())
             )
             ds.connection.use { conn ->
                 conn.prepareStatement(
@@ -941,7 +955,7 @@ object GeminiMeetingScribe {
                             addJsonObject { put("text", promptText) }
                             addJsonObject {
                                 putJsonObject("inline_data") {
-                                    put("mime_type", mimeType.ifBlank { "audio/mp4" })
+                                    put("mime_type", mimeType.ifBlank { "audio/aac" })
                                     put("data", audioBase64)
                                 }
                             }
@@ -965,13 +979,13 @@ object GeminiMeetingScribe {
             conn.disconnect()
 
             if (code !in 200..299) {
-                System.err.println("GEMINI SCRIBE HTTP $code: ${rawResp.take(400)}")
+                System.err.println("GEMINI SCRIBE HTTP $code (model=$GEMINI_MODEL): ${rawResp.take(400)}")
                 return@withContext buildFallbackNotes(
                     title = title,
                     attendees = attendees,
                     speakerTimeline = speakerTimeline,
                     chatTranscript = chatTranscript,
-                    reason = "AI transcription returned HTTP $code — check GEMINI_API_KEY / quota in Render."
+                    reason = "AI transcription returned HTTP $code ($GEMINI_MODEL) — check GEMINI_API_KEY / GEMINI_MODEL in Render."
                 )
             }
 
@@ -1522,7 +1536,11 @@ fun initializeMainframeStorage() {
                         dataPoolMb = saved.dataPoolMb,
                         purchaseHistory = CopyOnWriteArrayList(saved.purchaseHistory),
                         scheduledSessions = CopyOnWriteArrayList(saved.scheduledSessions),
-                        archivedSessions = CopyOnWriteArrayList(saved.archivedSessions)
+                        archivedSessions = CopyOnWriteArrayList(
+                            saved.archivedSessions.map { arc ->
+                                arc.copy(attendees = mergeDeduplicatedAttendees(arc.attendees, emptyList()))
+                            }
+                        )
                     )
                 }
                 restored.transactions.forEach { tx ->
@@ -1576,6 +1594,8 @@ class SponsoredRoom(
     val startedAtMs: Long = System.currentTimeMillis(),
     val startedAtStr: String = nowCat("yyyy-MM-dd HH:mm"),
     @Volatile var isActive: Boolean = true,
+    @Volatile var isLocked: Boolean = false,
+    @Volatile var maxDataCapMb: Double = 0.0, // 0.0 = unlimited (uses full host Data Shield)
     @Volatile var archived: Boolean = false,
     @Volatile var archiveId: String = "",
     @Volatile var totalConsumedMb: Double = 0.0,
@@ -1583,6 +1603,7 @@ class SponsoredRoom(
     val participants: CopyOnWriteArraySet<RoomParticipant> = CopyOnWriteArraySet(),
     val attendeeNames: CopyOnWriteArraySet<String> = CopyOnWriteArraySet(),
     val uidToName: ConcurrentHashMap<Int, String> = ConcurrentHashMap(),
+    val raisedHandUids: CopyOnWriteArraySet<Int> = CopyOnWriteArraySet(),
     val chatLog: CopyOnWriteArrayList<RoomChatMessage> = CopyOnWriteArrayList()
 )
 
@@ -1609,7 +1630,8 @@ suspend fun openLiveRoomForHost(
     account: HostAccount,
     requestedCode: String?,
     title: String,
-    roomMode: String
+    roomMode: String,
+    maxDataCapMb: Double = 0.0
 ): SponsoredRoom {
     account.activeRoomCode?.let { prevCode ->
         activeRooms[prevCode]?.let { oldRoom ->
@@ -1639,6 +1661,7 @@ suspend fun openLiveRoomForHost(
 
     val cleanTitle = sanitizePipeField(title, 60).ifBlank { "${account.companyName} LIVE" }
     val cleanMode = normalizeRoomMode(roomMode)
+    val safeCapMb = if (maxDataCapMb.isFinite() && maxDataCapMb > 0.0) maxDataCapMb else 0.0
 
     val room = SponsoredRoom(
         code = roomCode,
@@ -1646,7 +1669,8 @@ suspend fun openLiveRoomForHost(
         title = cleanTitle,
         roomMode = cleanMode,
         channelName = channelName,
-        agoraToken = mintedToken
+        agoraToken = mintedToken,
+        maxDataCapMb = safeCapMb
     )
     room.attendeeNames.add("${account.companyName} (Host)")
     room.chatLog.add(
@@ -1654,7 +1678,11 @@ suspend fun openLiveRoomForHost(
             timestamp = nowCat("HH:mm"),
             role = "SYSTEM",
             sender = "MAINFRAME",
-            text = "SESSION STARTED • $cleanTitle ($cleanMode)"
+            text = if (safeCapMb > 0.0) {
+                "SESSION STARTED • $cleanTitle ($cleanMode • CAP ${String.format(Locale.US, "%.0f", safeCapMb)} MB)"
+            } else {
+                "SESSION STARTED • $cleanTitle ($cleanMode)"
+            }
         )
     )
 
@@ -1807,10 +1835,11 @@ suspend fun broadcastRoomSync(room: SponsoredRoom) {
     val status: String
     synchronized(account) {
         remainingMb = account.dataPoolMb
+        val capLow = room.maxDataCapMb > 0.0 && (room.maxDataCapMb - room.totalConsumedMb) <= 50.0
         status = when {
             !room.isActive -> "ENDED"
             remainingMb <= 0.0 -> "DEPLETED"
-            remainingMb <= 100.0 -> "LOW_DATA"
+            remainingMb <= 100.0 || capLow -> "LOW_DATA"
             else -> "ACTIVE"
         }
     }
@@ -1833,6 +1862,19 @@ suspend fun broadcastRoomRoster(room: SponsoredRoom) {
         "$uid=${name.replace(";", " ").replace("=", "-")}"
     }
     val payload = "ROSTER:$serialized"
+    for (p in room.participants) {
+        try {
+            p.session.send(Frame.Text(payload))
+        } catch (_: Exception) {
+            room.participants.remove(p)
+        }
+    }
+}
+
+// PHASE 2 PUSH 2 & 3: LIVE ROOM MODERATION & CAP SYNC (LOCKED | RAISED_HAND_UIDS | MAX_DATA_CAP_MB)
+suspend fun broadcastModerationState(room: SponsoredRoom) {
+    val hands = room.raisedHandUids.joinToString(",")
+    val payload = "MOD_STATE:${room.isLocked}|$hands|${room.maxDataCapMb}"
     for (p in room.participants) {
         try {
             p.session.send(Frame.Text(payload))
@@ -1893,6 +1935,7 @@ suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String): String {
                 text = "SESSION ARCHIVED • ${reason.replace("_", " ")}"
             )
         )
+        val deduplicatedAttendees = mergeDeduplicatedAttendees(room.attendeeNames.toList(), emptyList())
         val archive = SessionArchiveRecord(
             id = room.archiveId,
             title = room.title,
@@ -1906,7 +1949,7 @@ suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String): String {
             estimatedCostUsd = estimatedCostUsd,
             terminationReason = reason.replace("_", " "),
             chatTranscript = room.chatLog.toList(),
-            attendees = room.attendeeNames.toList(),
+            attendees = deduplicatedAttendees,
             executiveSummary = "",
             dialogueTranscript = "",
             transcriptStatus = "NONE"
@@ -1936,6 +1979,7 @@ suspend fun processReportedDataUsage(room: SponsoredRoom, deltaMb: Double) {
     val account = hostAccounts[room.hostEmail] ?: return
 
     var depletedNow = false
+    var capReachedNow = false
     var remainingNow = 0.0
     synchronized(account) {
         account.dataPoolMb = (account.dataPoolMb - deltaMb).coerceAtLeast(0.0)
@@ -1943,23 +1987,32 @@ suspend fun processReportedDataUsage(room: SponsoredRoom, deltaMb: Double) {
         remainingNow = account.dataPoolMb
         if (remainingNow <= 0.0) {
             depletedNow = true
+        } else if (room.maxDataCapMb > 0.0 && room.totalConsumedMb >= room.maxDataCapMb) {
+            capReachedNow = true
         }
     }
 
-    if (depletedNow) {
-        broadcastRoomSync(room)
-        enforceRoomCutoff(room, "HOST_DATA_SHIELD_DEPLETED")
-    } else {
-        val now = System.currentTimeMillis()
-        if (now - lastUsageDiskSaveMs > 10_000L) {
-            lastUsageDiskSaveMs = now
-            persistAccount(account)
+    when {
+        depletedNow -> {
+            broadcastRoomSync(room)
+            enforceRoomCutoff(room, "HOST_DATA_SHIELD_DEPLETED")
         }
-        broadcastRoomSync(room)
-        pushStateToOrganization(
-            account,
-            "ROOM ${room.code} LIVE • ${String.format(Locale.US, "%.2f", remainingNow)} MB SHIELD LEFT"
-        )
+        capReachedNow -> {
+            broadcastRoomSync(room)
+            enforceRoomCutoff(room, "ROOM_DATA_CAP_REACHED")
+        }
+        else -> {
+            val now = System.currentTimeMillis()
+            if (now - lastUsageDiskSaveMs > 10_000L) {
+                lastUsageDiskSaveMs = now
+                persistAccount(account)
+            }
+            broadcastRoomSync(room)
+            pushStateToOrganization(
+                account,
+                "ROOM ${room.code} LIVE • ${String.format(Locale.US, "%.2f", remainingNow)} MB SHIELD LEFT"
+            )
+        }
     }
 }
 
@@ -2166,10 +2219,7 @@ fun main() {
                         return@post
                     }
 
-                    val mergedAttendees = (target.attendees + req.extraAttendees)
-                        .map { sanitizePipeField(it, 40) }
-                        .filter { it.isNotBlank() }
-                        .distinct()
+                    val mergedAttendees = mergeDeduplicatedAttendees(target.attendees, req.extraAttendees)
 
                     val processingRecord = target.copy(
                         attendees = mergedAttendees,
@@ -2542,7 +2592,8 @@ fun main() {
                         account = account,
                         requestedCode = null,
                         title = req.title.ifBlank { "${account.companyName} LIVE COMMS" },
-                        roomMode = req.roomMode
+                        roomMode = req.roomMode,
+                        maxDataCapMb = req.maxDataCapMb
                     )
                     call.respond(
                         HttpStatusCode.OK,
@@ -2635,7 +2686,7 @@ fun main() {
                 call.respondText(html, ContentType.Text.Html)
             }
 
-            // 4. PUBLIC GUEST ROOM JOIN (RATE LIMITED + NAMED GUESTS + SCHEDULED PRE-JOIN STATUS)
+            // 4. PUBLIC GUEST ROOM JOIN (RATE LIMITED + ROOM LOCK CHECK + NAMED GUESTS + SCHEDULED STATUS)
             post("/api/rooms/join") {
                 val ip = call.clientIpAddress()
                 val retryAfterSec = SlidingWindowRateLimiter.checkAndRecord("join:$ip", 20, 300_000L)
@@ -2661,6 +2712,8 @@ fun main() {
                 val room = activeRooms[cleanCode]
                 val hostAccount = room?.let { hostAccounts[it.hostEmail] }
                 val poolAvailable = hostAccount?.let { synchronized(it) { it.dataPoolMb } } ?: 0.0
+                val isHostRejoining = hostAccount != null &&
+                    cleanGuestName.equals(hostAccount.companyName, ignoreCase = true)
 
                 when {
                     room == null || !room.isActive || hostAccount == null -> {
@@ -2694,6 +2747,21 @@ fun main() {
                             )
                         }
                     }
+                    room.isLocked && !isHostRejoining -> {
+                        call.respond(
+                            HttpStatusCode.Forbidden,
+                            JoinRoomResponse(
+                                allowed = false,
+                                channelName = "",
+                                agoraToken = "",
+                                hostDataPoolMb = 0.0,
+                                hostCompany = hostAccount.companyName,
+                                title = room.title,
+                                roomMode = room.roomMode,
+                                message = "ROOM IS LOCKED BY ${hostAccount.companyName}. NEW ENTRIES ARE CLOSED."
+                            )
+                        )
+                    }
                     poolAvailable <= 0.0 -> {
                         call.respond(
                             HttpStatusCode.Forbidden,
@@ -2710,7 +2778,7 @@ fun main() {
                         )
                     }
                     else -> {
-                        if (cleanGuestName.isNotBlank()) {
+                        if (cleanGuestName.isNotBlank() && !isHostRejoining) {
                             room.attendeeNames.add(cleanGuestName)
                         }
                         call.respond(
@@ -2765,7 +2833,7 @@ fun main() {
                 }
             }
 
-            // 6. LIVE ROOM METERING, NAMED ROSTER, IN-ROOM CHAT & CUTOFF ENFORCEMENT WEBSOCKET
+            // 6. LIVE ROOM METERING, ROSTER, CHAT, HOST MODERATION & CUTOFF WEBSOCKET
             webSocket("/ws/room/{code}") {
                 val code = call.parameters["code"] ?: ""
                 val role = call.request.queryParameters["role"]?.uppercase() ?: "GUEST"
@@ -2776,6 +2844,12 @@ fun main() {
                 if (room == null || !room.isActive || hostAccount == null) {
                     send(Frame.Text("CUTOFF:ROOM_NOT_ACTIVE"))
                     close(CloseReason(CloseReason.Codes.NORMAL, "Room inactive"))
+                    return@webSocket
+                }
+
+                if (role == "GUEST" && room.isLocked) {
+                    send(Frame.Text("CUTOFF:ROOM_LOCKED_BY_HOST"))
+                    close(CloseReason(CloseReason.Codes.NORMAL, "Room locked"))
                     return@webSocket
                 }
 
@@ -2795,7 +2869,7 @@ fun main() {
                     displayName = displayName
                 )
                 room.participants.add(participant)
-                if (role == "GUEST") {
+                if (role == "GUEST" && !displayName.equals(hostAccount.companyName, ignoreCase = true)) {
                     room.attendeeNames.add(displayName)
                 }
 
@@ -2818,6 +2892,7 @@ fun main() {
                 }
                 broadcastRoomSync(room)
                 broadcastRoomRoster(room)
+                broadcastModerationState(room)
 
                 try {
                     for (frame in incoming) {
@@ -2834,6 +2909,7 @@ fun main() {
                                         participant.agoraUid = uid
                                         room.uidToName[uid] = participant.displayName
                                         broadcastRoomRoster(room)
+                                        broadcastModerationState(room)
                                     }
                                 }
                                 text.startsWith("CHAT:") -> {
@@ -2870,14 +2946,141 @@ fun main() {
                                         )
                                     }
                                 }
+                                // --- PHASE 2 PUSH 2: HOST MODERATION COMMANDS ---
+                                text.startsWith("LOCK_ROOM:") && role == "HOST" -> {
+                                    val locked = text.removePrefix("LOCK_ROOM:").trim().equals("true", ignoreCase = true)
+                                    room.isLocked = locked
+                                    broadcastModerationState(room)
+                                    broadcastRoomChat(
+                                        room,
+                                        RoomChatMessage(
+                                            timestamp = nowCat("HH:mm"),
+                                            role = "SYSTEM",
+                                            sender = "MAINFRAME",
+                                            text = if (locked) "HOST LOCKED ROOM (NEW ENTRIES BLOCKED)" else "HOST UNLOCKED ROOM"
+                                        )
+                                    )
+                                }
+                                text == "MUTE_ALL" && role == "HOST" -> {
+                                    for (p in room.participants) {
+                                        if (p.role == "GUEST") {
+                                            runCatching { p.session.send(Frame.Text("FORCE_MUTE:HOST")) }
+                                        }
+                                    }
+                                    broadcastRoomChat(
+                                        room,
+                                        RoomChatMessage(
+                                            timestamp = nowCat("HH:mm"),
+                                            role = "SYSTEM",
+                                            sender = "MAINFRAME",
+                                            text = "HOST MUTED ALL GUESTS"
+                                        )
+                                    )
+                                }
+                                text.startsWith("MUTE_GUEST:") && role == "HOST" -> {
+                                    val targetUid = text.removePrefix("MUTE_GUEST:").trim().toIntOrNull()
+                                    if (targetUid != null && targetUid > 0) {
+                                        val targets = room.participants.filter { it.role == "GUEST" && it.agoraUid == targetUid }
+                                        targets.forEach { t ->
+                                            runCatching { t.session.send(Frame.Text("FORCE_MUTE:HOST")) }
+                                        }
+                                        val targetName = targets.firstOrNull()?.displayName ?: room.uidToName[targetUid] ?: "GUEST $targetUid"
+                                        broadcastRoomChat(
+                                            room,
+                                            RoomChatMessage(
+                                                timestamp = nowCat("HH:mm"),
+                                                role = "SYSTEM",
+                                                sender = "MAINFRAME",
+                                                text = "HOST MUTED $targetName"
+                                            )
+                                        )
+                                    }
+                                }
+                                text.startsWith("KICK_GUEST:") && role == "HOST" -> {
+                                    val targetUid = text.removePrefix("KICK_GUEST:").trim().toIntOrNull()
+                                    if (targetUid != null && targetUid > 0) {
+                                        val targets = room.participants.filter { it.role == "GUEST" && it.agoraUid == targetUid }
+                                        val targetName = targets.firstOrNull()?.displayName ?: room.uidToName[targetUid] ?: "GUEST $targetUid"
+                                        room.raisedHandUids.remove(targetUid)
+                                        room.uidToName.remove(targetUid)
+                                        targets.forEach { t ->
+                                            room.participants.remove(t)
+                                            runCatching {
+                                                t.session.send(Frame.Text("CUTOFF:REMOVED_BY_HOST"))
+                                                t.session.close(CloseReason(CloseReason.Codes.NORMAL, "Removed by host"))
+                                            }
+                                        }
+                                        broadcastRoomChat(
+                                            room,
+                                            RoomChatMessage(
+                                                timestamp = nowCat("HH:mm"),
+                                                role = "SYSTEM",
+                                                sender = "MAINFRAME",
+                                                text = "$targetName WAS REMOVED BY HOST"
+                                            )
+                                        )
+                                        broadcastRoomSync(room)
+                                        broadcastRoomRoster(room)
+                                        broadcastModerationState(room)
+                                    }
+                                }
+                                text.startsWith("RAISE_HAND:") -> {
+                                    val raised = text.removePrefix("RAISE_HAND:").trim().equals("true", ignoreCase = true)
+                                    val uid = participant.agoraUid
+                                    if (uid > 0) {
+                                        if (raised) {
+                                            room.raisedHandUids.add(uid)
+                                            broadcastRoomChat(
+                                                room,
+                                                RoomChatMessage(
+                                                    timestamp = nowCat("HH:mm"),
+                                                    role = "SYSTEM",
+                                                    sender = "MAINFRAME",
+                                                    text = "${participant.displayName} RAISED HAND"
+                                                )
+                                            )
+                                        } else {
+                                            room.raisedHandUids.remove(uid)
+                                        }
+                                        broadcastModerationState(room)
+                                    }
+                                }
+                                text == "LOWER_ALL_HANDS" && role == "HOST" -> {
+                                    room.raisedHandUids.clear()
+                                    broadcastModerationState(room)
+                                }
+                                // --- PHASE 2 PUSH 3: LIVE PER-ROOM DATA CAP UPDATE ---
+                                text.startsWith("SET_DATA_CAP:") && role == "HOST" -> {
+                                    val capMb = text.removePrefix("SET_DATA_CAP:").trim().toDoubleOrNull() ?: 0.0
+                                    room.maxDataCapMb = if (capMb.isFinite() && capMb > 0.0) capMb else 0.0
+                                    broadcastModerationState(room)
+                                    broadcastRoomSync(room)
+                                    broadcastRoomChat(
+                                        room,
+                                        RoomChatMessage(
+                                            timestamp = nowCat("HH:mm"),
+                                            role = "SYSTEM",
+                                            sender = "MAINFRAME",
+                                            text = if (room.maxDataCapMb > 0.0) {
+                                                "HOST SET ROOM DATA CAP: ${String.format(Locale.US, "%.0f", room.maxDataCapMb)} MB"
+                                            } else {
+                                                "HOST REMOVED ROOM DATA CAP (FULL SHIELD)"
+                                            }
+                                        )
+                                    )
+                                }
                             }
                         }
                     }
                 } catch (_: Exception) {
                 } finally {
                     room.participants.remove(participant)
+                    if (participant.agoraUid > 0) {
+                        room.raisedHandUids.remove(participant.agoraUid)
+                    }
                     if (room.isActive) {
                         broadcastRoomSync(room)
+                        broadcastModerationState(room)
                     }
                 }
             }
@@ -3109,7 +3312,8 @@ data class TopUpPoolRequest(
 @Serializable
 data class CreateRoomRequest(
     val title: String = "",
-    val roomMode: String = "INTERACTIVE"
+    val roomMode: String = "INTERACTIVE",
+    val maxDataCapMb: Double = 0.0
 )
 
 @Serializable
@@ -3138,7 +3342,7 @@ data class UploadArchiveNotesRequest(
     val roomCode: String = "",
     val speakerTimeline: String = "",
     val audioBase64: String = "",
-    val mimeType: String = "audio/mp4",
+    val mimeType: String = "audio/aac",
     val extraAttendees: List<String> = emptyList()
 )
 
