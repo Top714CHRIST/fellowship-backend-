@@ -1,5 +1,5 @@
 // ============================================================
-// === START OF Main.kt — BATCH 1 OF 2 (REPLACE FULL FILE)  ===
+// === START OF Main.kt — BATCH 1 OF 2 (REPLACE BATCH 1)    ===
 // ============================================================
 
 import com.auth0.jwt.JWT
@@ -72,9 +72,10 @@ val DB_PASSWORD: String = System.getenv("DB_PASSWORD")?.trim().orEmpty()
 val ADMIN_USERNAME: String = System.getenv("ADMIN_USERNAME")?.trim().orEmpty().ifBlank { "mother" }
 val ADMIN_PASSWORD: String = System.getenv("ADMIN_PASSWORD")?.trim().orEmpty()
 
-// AI Meeting Scribe (GEMINI_API_KEY & optional GEMINI_MODEL in Render Environment Group)
+// AI Meeting Scribe (GEMINI_API_KEY, GEMINI_MODEL & optional GEMINI_FALLBACK_MODEL in Render Environment Group)
 val GEMINI_API_KEY: String = System.getenv("GEMINI_API_KEY")?.trim().orEmpty()
 val GEMINI_MODEL: String = System.getenv("GEMINI_MODEL")?.trim().orEmpty().ifBlank { "gemini-3.8-flash" }
+val GEMINI_FALLBACK_MODEL: String = System.getenv("GEMINI_FALLBACK_MODEL")?.trim().orEmpty().ifBlank { "gemini-2.5-flash" }
 
 // Production cutover switches (set STARTING_LIQUIDITY_USD=0.0 and STARTING_POOL_MB=0.0 on Render when going live)
 val STARTING_LIQUIDITY_USD: Double = System.getenv("STARTING_LIQUIDITY_USD")?.toDoubleOrNull() ?: 10_000_000_000.00
@@ -853,8 +854,11 @@ object NeonDatabase {
     }
 }
 
-// --- AI MEETING SCRIBE (SPOKEN DIALOGUE TRANSCRIPT + EXECUTIVE SUMMARY VIA GEMINI API) ---
+// --- AI MEETING SCRIBE (SPOKEN DIALOGUE TRANSCRIPT + EXECUTIVE SUMMARY WITH RETRY & FAILOVER) ---
 object GeminiMeetingScribe {
+    private val RETRYABLE_HTTP_CODES = setOf(429, 500, 502, 503, 504)
+    private const val MAX_ATTEMPTS_PER_MODEL = 3
+
     private fun buildFallbackNotes(
         title: String,
         attendees: List<String>,
@@ -890,6 +894,36 @@ object GeminiMeetingScribe {
             }
         }
         return Triple(summary.trim(), dialogue.trim(), "FALLBACK")
+    }
+
+    private fun parseGeminiSuccess(rawResp: String): Triple<String, String, String>? {
+        val root = persistenceJson.parseToJsonElement(rawResp).jsonObject
+        val parts = root["candidates"]?.jsonArray?.firstOrNull()
+            ?.jsonObject?.get("content")?.jsonObject?.get("parts")?.jsonArray
+        val fullText = parts
+            ?.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
+            ?.joinToString("\n")
+            .orEmpty()
+            .trim()
+
+        if (fullText.isBlank()) return null
+
+        val summaryPart: String
+        val dialoguePart: String
+        if (fullText.contains("===DIALOGUE===")) {
+            val split = fullText.split("===DIALOGUE===", limit = 2)
+            summaryPart = split[0].replace("===SUMMARY===", "").trim()
+            dialoguePart = split[1].trim()
+        } else {
+            summaryPart = fullText.replace("===SUMMARY===", "").trim()
+            dialoguePart = ""
+        }
+
+        return Triple(
+            summaryPart.ifBlank { "Meeting completed." },
+            dialoguePart.ifBlank { "No intelligible spoken dialogue detected." },
+            "READY"
+        )
     }
 
     suspend fun transcribeAndSummarize(
@@ -946,94 +980,104 @@ object GeminiMeetingScribe {
             ). Omit filler noise or silence. If no intelligible speech is present in the audio, state that clearly.
         """.trimIndent()
 
-        try {
-            val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent?key=${URLEncoder.encode(GEMINI_API_KEY, "UTF-8")}"
-            val payload = buildJsonObject {
-                putJsonArray("contents") {
-                    addJsonObject {
-                        putJsonArray("parts") {
-                            addJsonObject { put("text", promptText) }
-                            addJsonObject {
-                                putJsonObject("inline_data") {
-                                    put("mime_type", mimeType.ifBlank { "audio/aac" })
-                                    put("data", audioBase64)
-                                }
+        val payloadBytes = buildJsonObject {
+            putJsonArray("contents") {
+                addJsonObject {
+                    putJsonArray("parts") {
+                        addJsonObject { put("text", promptText) }
+                        addJsonObject {
+                            putJsonObject("inline_data") {
+                                put("mime_type", mimeType.ifBlank { "audio/aac" })
+                                put("data", audioBase64)
                             }
                         }
                     }
                 }
-            }.toString()
-
-            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 30_000
-                readTimeout = 120_000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             }
-            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+        }.toString().toByteArray(Charsets.UTF_8)
 
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val rawResp = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-            conn.disconnect()
+        val candidateModels = listOf(GEMINI_MODEL, GEMINI_FALLBACK_MODEL)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
 
-            if (code !in 200..299) {
-                System.err.println("GEMINI SCRIBE HTTP $code (model=$GEMINI_MODEL): ${rawResp.take(400)}")
-                return@withContext buildFallbackNotes(
-                    title = title,
-                    attendees = attendees,
-                    speakerTimeline = speakerTimeline,
-                    chatTranscript = chatTranscript,
-                    reason = "AI transcription returned HTTP $code ($GEMINI_MODEL) — check GEMINI_API_KEY / GEMINI_MODEL in Render."
-                )
+        var lastFailureReason = "AI transcription failed across all configured models."
+
+        for (modelName in candidateModels) {
+            val endpoint =
+                "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent?key=${URLEncoder.encode(GEMINI_API_KEY, "UTF-8")}"
+
+            for (attempt in 1..MAX_ATTEMPTS_PER_MODEL) {
+                try {
+                    val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 30_000
+                        readTimeout = 120_000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    }
+                    conn.outputStream.use { it.write(payloadBytes) }
+
+                    val code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val rawResp = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    conn.disconnect()
+
+                    if (code in 200..299) {
+                        val parsed = runCatching { parseGeminiSuccess(rawResp) }.getOrNull()
+                        if (parsed != null) {
+                            println("GEMINI SCRIBE OK: model=$modelName attempt=$attempt")
+                            return@withContext parsed
+                        }
+                        lastFailureReason = "AI transcription returned an empty response ($modelName)."
+                        if (attempt < MAX_ATTEMPTS_PER_MODEL) {
+                            delay((attempt * 2000L))
+                            continue
+                        }
+                        break
+                    }
+
+                    System.err.println("GEMINI SCRIBE HTTP $code (model=$modelName, attempt=$attempt/$MAX_ATTEMPTS_PER_MODEL): ${rawResp.take(400)}")
+                    lastFailureReason = "AI transcription returned HTTP $code ($modelName) — check GEMINI_API_KEY / GEMINI_MODEL in Render."
+
+                    when {
+                        code in RETRYABLE_HTTP_CODES && attempt < MAX_ATTEMPTS_PER_MODEL -> {
+                            delay(attempt * 2_500L)
+                            continue
+                        }
+                        code == 404 -> {
+                            // Model unavailable/renamed: immediately fail over to GEMINI_FALLBACK_MODEL
+                            break
+                        }
+                        code in setOf(400, 401, 403) -> {
+                            // Auth/payload error: retrying won't help
+                            return@withContext buildFallbackNotes(
+                                title = title,
+                                attendees = attendees,
+                                speakerTimeline = speakerTimeline,
+                                chatTranscript = chatTranscript,
+                                reason = lastFailureReason
+                            )
+                        }
+                        else -> break
+                    }
+                } catch (e: Exception) {
+                    System.err.println("GEMINI SCRIBE ERROR (model=$modelName, attempt=$attempt): ${e.message}")
+                    lastFailureReason = "AI transcription error ($modelName): ${e.message}"
+                    if (attempt < MAX_ATTEMPTS_PER_MODEL) {
+                        delay(attempt * 2_500L)
+                    }
+                }
             }
-
-            val root = persistenceJson.parseToJsonElement(rawResp).jsonObject
-            val parts = root["candidates"]?.jsonArray?.firstOrNull()
-                ?.jsonObject?.get("content")?.jsonObject?.get("parts")?.jsonArray
-            val fullText = parts
-                ?.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
-                ?.joinToString("\n")
-                .orEmpty()
-                .trim()
-
-            if (fullText.isBlank()) {
-                return@withContext buildFallbackNotes(
-                    title = title,
-                    attendees = attendees,
-                    speakerTimeline = speakerTimeline,
-                    chatTranscript = chatTranscript,
-                    reason = "AI transcription returned an empty response."
-                )
-            }
-
-            val summaryPart: String
-            val dialoguePart: String
-            if (fullText.contains("===DIALOGUE===")) {
-                val split = fullText.split("===DIALOGUE===", limit = 2)
-                summaryPart = split[0].replace("===SUMMARY===", "").trim()
-                dialoguePart = split[1].trim()
-            } else {
-                summaryPart = fullText.replace("===SUMMARY===", "").trim()
-                dialoguePart = ""
-            }
-
-            Triple(
-                summaryPart.ifBlank { "Meeting completed." },
-                dialoguePart.ifBlank { "No intelligible spoken dialogue detected." },
-                "READY"
-            )
-        } catch (e: Exception) {
-            System.err.println("GEMINI SCRIBE ERROR: ${e.message}")
-            buildFallbackNotes(
-                title = title,
-                attendees = attendees,
-                speakerTimeline = speakerTimeline,
-                chatTranscript = chatTranscript,
-                reason = "AI transcription error: ${e.message}"
-            )
         }
+
+        buildFallbackNotes(
+            title = title,
+            attendees = attendees,
+            speakerTimeline = speakerTimeline,
+            chatTranscript = chatTranscript,
+            reason = lastFailureReason
+        )
     }
 }
 
@@ -1261,7 +1305,7 @@ object AgoraTokenGenerator {
 }
 
 // ============================================================
-// === END OF Main.kt — BATCH 1 OF 2 (PASTE BATCH 2 BELOW)  ===
+// === END OF Main.kt — BATCH 1 OF 2 (KEEP BATCH 2 BELOW)   ===
 // ============================================================
 // ============================================================
 // === START OF Main.kt — BATCH 2 OF 2 (PASTE BELOW BATCH 1) ==
