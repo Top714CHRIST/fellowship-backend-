@@ -1,5 +1,5 @@
 // ============================================================
-// === START OF Main.kt — BATCH 1 OF 2 (REPLACE BATCH 1)    ===
+// === START OF Main.kt — BATCH 1 OF 2 (REPLACE FULL FILE)  ===
 // ============================================================
 
 import com.auth0.jwt.JWT
@@ -72,10 +72,11 @@ val DB_PASSWORD: String = System.getenv("DB_PASSWORD")?.trim().orEmpty()
 val ADMIN_USERNAME: String = System.getenv("ADMIN_USERNAME")?.trim().orEmpty().ifBlank { "mother" }
 val ADMIN_PASSWORD: String = System.getenv("ADMIN_PASSWORD")?.trim().orEmpty()
 
-// AI Meeting Scribe (GEMINI_API_KEY, GEMINI_MODEL & optional GEMINI_FALLBACK_MODEL in Render Environment Group)
+// AI Meeting Scribe (3-tier active Flash failover chain: 3.8-flash -> 3.6-flash -> 3.5-flash-lite)
 val GEMINI_API_KEY: String = System.getenv("GEMINI_API_KEY")?.trim().orEmpty()
 val GEMINI_MODEL: String = System.getenv("GEMINI_MODEL")?.trim().orEmpty().ifBlank { "gemini-3.8-flash" }
-val GEMINI_FALLBACK_MODEL: String = System.getenv("GEMINI_FALLBACK_MODEL")?.trim().orEmpty().ifBlank { "gemini-2.5-flash" }
+val GEMINI_FALLBACK_MODEL: String = System.getenv("GEMINI_FALLBACK_MODEL")?.trim().orEmpty().ifBlank { "gemini-3.6-flash" }
+val GEMINI_LITE_FALLBACK_MODEL: String = System.getenv("GEMINI_LITE_FALLBACK_MODEL")?.trim().orEmpty().ifBlank { "gemini-3.5-flash-lite" }
 
 // Production cutover switches (set STARTING_LIQUIDITY_USD=0.0 and STARTING_POOL_MB=0.0 on Render when going live)
 val STARTING_LIQUIDITY_USD: Double = System.getenv("STARTING_LIQUIDITY_USD")?.toDoubleOrNull() ?: 10_000_000_000.00
@@ -854,7 +855,7 @@ object NeonDatabase {
     }
 }
 
-// --- AI MEETING SCRIBE (SPOKEN DIALOGUE TRANSCRIPT + EXECUTIVE SUMMARY WITH RETRY & FAILOVER) ---
+// --- AI MEETING SCRIBE (3-TIER FLASH FAILOVER + EXPONENTIAL BACKOFF + HEADER AUTH) ---
 object GeminiMeetingScribe {
     private val RETRYABLE_HTTP_CODES = setOf(429, 500, 502, 503, 504)
     private const val MAX_ATTEMPTS_PER_MODEL = 3
@@ -996,16 +997,15 @@ object GeminiMeetingScribe {
             }
         }.toString().toByteArray(Charsets.UTF_8)
 
-        val candidateModels = listOf(GEMINI_MODEL, GEMINI_FALLBACK_MODEL)
+        val candidateModels = listOf(GEMINI_MODEL, GEMINI_FALLBACK_MODEL, GEMINI_LITE_FALLBACK_MODEL)
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .distinct()
 
-        var lastFailureReason = "AI transcription failed across all configured models."
+        val attemptErrors = mutableListOf<String>()
 
         for (modelName in candidateModels) {
-            val endpoint =
-                "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent?key=${URLEncoder.encode(GEMINI_API_KEY, "UTF-8")}"
+            val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent"
 
             for (attempt in 1..MAX_ATTEMPTS_PER_MODEL) {
                 try {
@@ -1015,6 +1015,7 @@ object GeminiMeetingScribe {
                         readTimeout = 120_000
                         doOutput = true
                         setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                        setRequestProperty("x-goog-api-key", GEMINI_API_KEY)
                     }
                     conn.outputStream.use { it.write(payloadBytes) }
 
@@ -1029,43 +1030,42 @@ object GeminiMeetingScribe {
                             println("GEMINI SCRIBE OK: model=$modelName attempt=$attempt")
                             return@withContext parsed
                         }
-                        lastFailureReason = "AI transcription returned an empty response ($modelName)."
                         if (attempt < MAX_ATTEMPTS_PER_MODEL) {
-                            delay((attempt * 2000L))
+                            delay(attempt * 2_000L)
                             continue
                         }
+                        attemptErrors.add("$modelName=EMPTY")
                         break
                     }
 
                     System.err.println("GEMINI SCRIBE HTTP $code (model=$modelName, attempt=$attempt/$MAX_ATTEMPTS_PER_MODEL): ${rawResp.take(400)}")
-                    lastFailureReason = "AI transcription returned HTTP $code ($modelName) — check GEMINI_API_KEY / GEMINI_MODEL in Render."
 
                     when {
                         code in RETRYABLE_HTTP_CODES && attempt < MAX_ATTEMPTS_PER_MODEL -> {
                             delay(attempt * 2_500L)
                             continue
                         }
-                        code == 404 -> {
-                            // Model unavailable/renamed: immediately fail over to GEMINI_FALLBACK_MODEL
-                            break
-                        }
                         code in setOf(400, 401, 403) -> {
-                            // Auth/payload error: retrying won't help
+                            attemptErrors.add("$modelName=HTTP_$code")
                             return@withContext buildFallbackNotes(
                                 title = title,
                                 attendees = attendees,
                                 speakerTimeline = speakerTimeline,
                                 chatTranscript = chatTranscript,
-                                reason = lastFailureReason
+                                reason = "AI transcription rejected (${attemptErrors.joinToString("; ")}) — check GEMINI_API_KEY in Render."
                             )
                         }
-                        else -> break
+                        else -> {
+                            attemptErrors.add("$modelName=HTTP_$code")
+                            break
+                        }
                     }
                 } catch (e: Exception) {
                     System.err.println("GEMINI SCRIBE ERROR (model=$modelName, attempt=$attempt): ${e.message}")
-                    lastFailureReason = "AI transcription error ($modelName): ${e.message}"
                     if (attempt < MAX_ATTEMPTS_PER_MODEL) {
                         delay(attempt * 2_500L)
+                    } else {
+                        attemptErrors.add("$modelName=${e.javaClass.simpleName}")
                     }
                 }
             }
@@ -1076,7 +1076,7 @@ object GeminiMeetingScribe {
             attendees = attendees,
             speakerTimeline = speakerTimeline,
             chatTranscript = chatTranscript,
-            reason = lastFailureReason
+            reason = "AI transcription failed (${attemptErrors.joinToString("; ")}) — check Render GEMINI_API_KEY / GEMINI_MODEL."
         )
     }
 }
@@ -1305,7 +1305,7 @@ object AgoraTokenGenerator {
 }
 
 // ============================================================
-// === END OF Main.kt — BATCH 1 OF 2 (KEEP BATCH 2 BELOW)   ===
+// === END OF Main.kt — BATCH 1 OF 2 (PASTE BATCH 2 BELOW)  ===
 // ============================================================
 // ============================================================
 // === START OF Main.kt — BATCH 2 OF 2 (PASTE BELOW BATCH 1) ==
@@ -2949,7 +2949,7 @@ fun main() {
                                 }
                                 text.startsWith("UID:") -> {
                                     val uid = text.removePrefix("UID:").trim().toIntOrNull()
-                                    if (uid != null && uid > 0) {
+                                    if (uid != null && uid != 0) {
                                         participant.agoraUid = uid
                                         room.uidToName[uid] = participant.displayName
                                         broadcastRoomRoster(room)
@@ -2990,7 +2990,7 @@ fun main() {
                                         )
                                     }
                                 }
-                                // --- PHASE 2 PUSH 2: HOST MODERATION COMMANDS ---
+                                // --- PHASE 2 PUSH 2: HOST MODERATION COMMANDS (SUPPORTS ALL NON-ZERO AGORA UIDS) ---
                                 text.startsWith("LOCK_ROOM:") && role == "HOST" -> {
                                     val locked = text.removePrefix("LOCK_ROOM:").trim().equals("true", ignoreCase = true)
                                     room.isLocked = locked
@@ -3023,7 +3023,7 @@ fun main() {
                                 }
                                 text.startsWith("MUTE_GUEST:") && role == "HOST" -> {
                                     val targetUid = text.removePrefix("MUTE_GUEST:").trim().toIntOrNull()
-                                    if (targetUid != null && targetUid > 0) {
+                                    if (targetUid != null && targetUid != 0) {
                                         val targets = room.participants.filter { it.role == "GUEST" && it.agoraUid == targetUid }
                                         targets.forEach { t ->
                                             runCatching { t.session.send(Frame.Text("FORCE_MUTE:HOST")) }
@@ -3042,7 +3042,7 @@ fun main() {
                                 }
                                 text.startsWith("KICK_GUEST:") && role == "HOST" -> {
                                     val targetUid = text.removePrefix("KICK_GUEST:").trim().toIntOrNull()
-                                    if (targetUid != null && targetUid > 0) {
+                                    if (targetUid != null && targetUid != 0) {
                                         val targets = room.participants.filter { it.role == "GUEST" && it.agoraUid == targetUid }
                                         val targetName = targets.firstOrNull()?.displayName ?: room.uidToName[targetUid] ?: "GUEST $targetUid"
                                         room.raisedHandUids.remove(targetUid)
@@ -3071,18 +3071,19 @@ fun main() {
                                 text.startsWith("RAISE_HAND:") -> {
                                     val raised = text.removePrefix("RAISE_HAND:").trim().equals("true", ignoreCase = true)
                                     val uid = participant.agoraUid
-                                    if (uid > 0) {
+                                    if (uid != 0) {
                                         if (raised) {
-                                            room.raisedHandUids.add(uid)
-                                            broadcastRoomChat(
-                                                room,
-                                                RoomChatMessage(
-                                                    timestamp = nowCat("HH:mm"),
-                                                    role = "SYSTEM",
-                                                    sender = "MAINFRAME",
-                                                    text = "${participant.displayName} RAISED HAND"
+                                            if (room.raisedHandUids.add(uid)) {
+                                                broadcastRoomChat(
+                                                    room,
+                                                    RoomChatMessage(
+                                                        timestamp = nowCat("HH:mm"),
+                                                        role = "SYSTEM",
+                                                        sender = "MAINFRAME",
+                                                        text = "${participant.displayName} RAISED HAND"
+                                                    )
                                                 )
-                                            )
+                                            }
                                         } else {
                                             room.raisedHandUids.remove(uid)
                                         }
@@ -3119,7 +3120,7 @@ fun main() {
                 } catch (_: Exception) {
                 } finally {
                     room.participants.remove(participant)
-                    if (participant.agoraUid > 0) {
+                    if (participant.agoraUid != 0) {
                         room.raisedHandUids.remove(participant.agoraUid)
                     }
                     if (room.isActive) {
