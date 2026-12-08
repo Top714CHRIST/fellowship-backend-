@@ -72,10 +72,10 @@ val DB_PASSWORD: String = System.getenv("DB_PASSWORD")?.trim().orEmpty()
 val ADMIN_USERNAME: String = System.getenv("ADMIN_USERNAME")?.trim().orEmpty().ifBlank { "mother" }
 val ADMIN_PASSWORD: String = System.getenv("ADMIN_PASSWORD")?.trim().orEmpty()
 
-// AI Meeting Scribe (3-tier active Flash failover chain: 3.8-flash -> 3.6-flash -> 3.5-flash-lite)
+// AI Meeting Scribe (3-tier active Flash failover chain: 3.6-flash -> 3.8-flash -> 3.5-flash-lite)
 val GEMINI_API_KEY: String = System.getenv("GEMINI_API_KEY")?.trim().orEmpty()
-val GEMINI_MODEL: String = System.getenv("GEMINI_MODEL")?.trim().orEmpty().ifBlank { "gemini-3.8-flash" }
-val GEMINI_FALLBACK_MODEL: String = System.getenv("GEMINI_FALLBACK_MODEL")?.trim().orEmpty().ifBlank { "gemini-3.6-flash" }
+val GEMINI_MODEL: String = System.getenv("GEMINI_MODEL")?.trim().orEmpty().ifBlank { "gemini-3.6-flash" }
+val GEMINI_FALLBACK_MODEL: String = System.getenv("GEMINI_FALLBACK_MODEL")?.trim().orEmpty().ifBlank { "gemini-3.8-flash" }
 val GEMINI_LITE_FALLBACK_MODEL: String = System.getenv("GEMINI_LITE_FALLBACK_MODEL")?.trim().orEmpty().ifBlank { "gemini-3.5-flash-lite" }
 
 // Production cutover switches (set STARTING_LIQUIDITY_USD=0.0 and STARTING_POOL_MB=0.0 on Render when going live)
@@ -341,7 +341,7 @@ object NeonDatabase {
                 }
             }
             dataSource = ds
-            println("NEON DB: Connected and schema verified (security, moderation, schedules, attendees & AI notes ready).")
+            println("NEON DB: Connected and schema verified (security, moderation, schedules, manual archives & AI notes ready).")
         } catch (e: Exception) {
             System.err.println("NEON DB INIT FAILED — falling back to local JSON: ${e.message}")
             e.printStackTrace()
@@ -445,7 +445,7 @@ object NeonDatabase {
                         FROM session_archives
                         WHERE host_email = ?
                         ORDER BY created_at DESC
-                        LIMIT 30
+                        LIMIT 50
                         """.trimIndent()
                     ).use { ps ->
                         ps.setString(1, acc.email)
@@ -730,6 +730,24 @@ object NeonDatabase {
         }
     }
 
+    fun deleteSessionArchive(archiveId: String, hostEmail: String): Boolean {
+        val ds = dataSource ?: return false
+        return try {
+            ds.connection.use { conn ->
+                conn.prepareStatement(
+                    "DELETE FROM session_archives WHERE id = ? AND host_email = ?"
+                ).use { ps ->
+                    ps.setString(1, archiveId)
+                    ps.setString(2, hostEmail)
+                    ps.executeUpdate() > 0
+                }
+            }
+        } catch (e: Exception) {
+            System.err.println("NEON DB ARCHIVE DELETE ERROR: ${e.message}")
+            false
+        }
+    }
+
     fun upsertPaynowTransaction(tx: PaynowTransactionRecord) {
         val ds = dataSource ?: return
         try {
@@ -988,7 +1006,7 @@ object GeminiMeetingScribe {
                         addJsonObject { put("text", promptText) }
                         addJsonObject {
                             putJsonObject("inline_data") {
-                                put("mime_type", mimeType.ifBlank { "audio/aac" })
+                                put("mime_type", mimeType.ifBlank { "audio/wav" })
                                 put("data", audioBase64)
                             }
                         }
@@ -1436,7 +1454,7 @@ fun saveLocalFallbackJson() {
                         dataPoolMb = acc.dataPoolMb,
                         purchaseHistory = acc.purchaseHistory.take(25),
                         scheduledSessions = acc.scheduledSessions.take(25),
-                        archivedSessions = acc.archivedSessions.take(30)
+                        archivedSessions = acc.archivedSessions.take(50)
                     )
                 }
             }
@@ -1521,6 +1539,14 @@ suspend fun removePersistedSchedule(id: String) = withContext(Dispatchers.IO) {
 suspend fun persistSessionArchive(hostEmail: String, archive: SessionArchiveRecord) = withContext(Dispatchers.IO) {
     if (NeonDatabase.isConnected) {
         NeonDatabase.insertSessionArchive(hostEmail, archive)
+    } else {
+        saveLocalFallbackJson()
+    }
+}
+
+suspend fun removePersistedArchive(archiveId: String, hostEmail: String) = withContext(Dispatchers.IO) {
+    if (NeonDatabase.isConnected) {
+        NeonDatabase.deleteSessionArchive(archiveId, hostEmail)
     } else {
         saveLocalFallbackJson()
     }
@@ -1750,7 +1776,7 @@ fun buildHostStateResponse(account: HostAccount): HostStateResponse {
             activeRoomCode = account.activeRoomCode,
             purchaseHistory = account.purchaseHistory.take(10),
             scheduledSessions = account.scheduledSessions.take(20),
-            archivedSessions = account.archivedSessions.take(25)
+            archivedSessions = account.archivedSessions.take(50)
         )
     }
 }
@@ -1999,7 +2025,8 @@ suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String): String {
             transcriptStatus = "NONE"
         )
         account.archivedSessions.add(0, archive)
-        while (account.archivedSessions.size > 50) {
+        // Keep RAM bounded without ever auto-deleting persisted rows in Neon PostgreSQL
+        while (account.archivedSessions.size > 100) {
             account.archivedSessions.removeAt(account.archivedSessions.size - 1)
         }
         persistSessionArchive(account.email, archive)
@@ -2242,7 +2269,32 @@ fun main() {
 
                 get("/api/archives") {
                     val account = call.currentHost() ?: return@get call.respond(HttpStatusCode.Unauthorized)
-                    call.respond(HttpStatusCode.OK, account.archivedSessions.take(30))
+                    call.respond(HttpStatusCode.OK, account.archivedSessions.take(50))
+                }
+
+                // MANUAL DOSSIER DELETE (STRICTLY SCOPED TO AUTHENTICATED HOST ORGANIZATION)
+                post("/api/archives/delete") {
+                    val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
+                    val req = call.receive<ArchiveIdRequest>()
+                    val cleanId = req.id.trim()
+                    if (cleanId.isBlank()) {
+                        call.respond(HttpStatusCode.BadRequest, MessageResponse("ARCHIVE ID REQUIRED."))
+                        return@post
+                    }
+
+                    val removed = synchronized(account) {
+                        val match = account.archivedSessions.firstOrNull { it.id == cleanId }
+                        if (match != null) {
+                            account.archivedSessions.remove(match)
+                        }
+                        match
+                    }
+                    removePersistedArchive(cleanId, account.email)
+                    pushStateToOrganization(
+                        account,
+                        "DOSSIER DELETED: ${removed?.title ?: cleanId}"
+                    )
+                    call.respond(HttpStatusCode.OK, MessageResponse("DOSSIER PERMANENTLY DELETED"))
                 }
 
                 // AI MEETING SCRIBE: UPLOAD HOST AUDIO + SPEAKER TIMELINE -> DIALOGUE & EXECUTIVE SUMMARY
@@ -3375,6 +3427,11 @@ data class ScheduleIdRequest(
 )
 
 @Serializable
+data class ArchiveIdRequest(
+    val id: String
+)
+
+@Serializable
 data class ScheduleActionResponse(
     val success: Boolean,
     val session: ScheduledSessionRecord? = null,
@@ -3387,7 +3444,7 @@ data class UploadArchiveNotesRequest(
     val roomCode: String = "",
     val speakerTimeline: String = "",
     val audioBase64: String = "",
-    val mimeType: String = "audio/aac",
+    val mimeType: String = "audio/wav",
     val extraAttendees: List<String> = emptyList()
 )
 
