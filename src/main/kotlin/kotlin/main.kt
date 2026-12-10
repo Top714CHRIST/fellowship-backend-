@@ -1,5 +1,5 @@
 // ============================================================
-// === START OF Main.kt — BATCH 1 OF 2 (REPLACE FULL FILE)  ===
+// === START OF Main.kt — BATCH 1 OF 3 (REPLACE FULL FILE)  ===
 // ============================================================
 
 import com.auth0.jwt.JWT
@@ -54,8 +54,9 @@ import kotlin.math.roundToLong
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 
-// --- CLOUD, AGORA, PAYNOW, AI SCRIBE & NEON CONFIGURATION (READ FROM RENDER ENV VARS) ---
+// --- CLOUD, AGORA, PAYNOW, AI SCRIBE, COMPLIANCE & NEON CONFIGURATION (READ FROM RENDER ENV VARS) ---
 val PUBLIC_BASE_URL: String = (System.getenv("PUBLIC_BASE_URL") ?: "https://fellowship-backend-1-j56v.onrender.com").trimEnd('/')
+val SUPPORT_EMAIL: String = System.getenv("SUPPORT_EMAIL")?.trim().orEmpty().ifBlank { "support@fellowship.co.zw" }
 val AGORA_APP_ID: String = System.getenv("AGORA_APP_ID") ?: "4754cb0871bb457086d719ddb5aa163c"
 val AGORA_APP_CERTIFICATE: String = System.getenv("AGORA_APP_CERTIFICATE") ?: "PASTE_YOUR_32_CHAR_PRIMARY_CERTIFICATE_HERE"
 const val FALLBACK_TEMP_TOKEN = "007eJxTYNhbH2AuFPL0vZagsl61elP8hZfLGVuFTKp/a22X+2jycK8Cg4m5qUlykoGFuWFSkompuYGFWYq5oWVKSpJpYqKhmXHyIVHW7IZARgah/mQWRgYIBPF5GYJdnUP8g+IdfQI8HBUYGAC95x74"
@@ -181,7 +182,6 @@ object SlidingWindowRateLimiter {
     fun checkAndRecord(key: String, maxRequests: Int, windowMs: Long): Long {
         val now = System.currentTimeMillis()
         if (buckets.size > 5000) {
-            // Opportunistic cleanup to keep memory flat
             buckets.entries.removeIf { (_, list) ->
                 synchronized(list) {
                     list.removeIf { now - it > 3_600_000L }
@@ -215,7 +215,7 @@ fun ApplicationCall.clientIpAddress(): String {
     return request.local.remoteHost
 }
 
-// --- NEON POSTGRESQL PERSISTENCE ENGINE (HIKARICP + ATOMIC SETTLEMENT + SCHEDULES + ARCHIVES) ---
+// --- NEON POSTGRESQL PERSISTENCE ENGINE (HIKARICP + ATOMIC SETTLEMENT + SCHEDULES + ARCHIVES + COMPLIANCE DELETION) ---
 object NeonDatabase {
     @Volatile
     private var dataSource: HikariDataSource? = null
@@ -341,7 +341,7 @@ object NeonDatabase {
                 }
             }
             dataSource = ds
-            println("NEON DB: Connected and schema verified (security, moderation, schedules, manual archives & AI notes ready).")
+            println("NEON DB: Connected and schema verified (security, moderation, schedules, manual archives, AI notes & account deletion ready).")
         } catch (e: Exception) {
             System.err.println("NEON DB INIT FAILED — falling back to local JSON: ${e.message}")
             e.printStackTrace()
@@ -744,6 +744,51 @@ object NeonDatabase {
             }
         } catch (e: Exception) {
             System.err.println("NEON DB ARCHIVE DELETE ERROR: ${e.message}")
+            false
+        }
+    }
+
+    // GOOGLE PLAY MANDATORY COMPLIANCE: PERMANENTLY DELETE HOST ACCOUNT & ASSOCIATED DATA
+    fun deleteHostAccountCompletely(email: String): Boolean {
+        val ds = dataSource ?: return false
+        return try {
+            ds.connection.use { conn ->
+                conn.autoCommit = false
+                try {
+                    conn.prepareStatement("DELETE FROM session_archives WHERE host_email = ?").use { ps ->
+                        ps.setString(1, email)
+                        ps.executeUpdate()
+                    }
+                    conn.prepareStatement("DELETE FROM scheduled_sessions WHERE host_email = ?").use { ps ->
+                        ps.setString(1, email)
+                        ps.executeUpdate()
+                    }
+                    conn.prepareStatement("DELETE FROM purchase_logs WHERE host_email = ?").use { ps ->
+                        ps.setString(1, email)
+                        ps.executeUpdate()
+                    }
+                    // Retain minimal anonymized payment reference records for financial compliance while wiping email PII
+                    conn.prepareStatement(
+                        "UPDATE paynow_transactions SET host_email = 'REDACTED' WHERE host_email = ?"
+                    ).use { ps ->
+                        ps.setString(1, email)
+                        ps.executeUpdate()
+                    }
+                    val deletedCount = conn.prepareStatement("DELETE FROM host_accounts WHERE email = ?").use { ps ->
+                        ps.setString(1, email)
+                        ps.executeUpdate()
+                    }
+                    conn.commit()
+                    deletedCount > 0
+                } catch (e: Exception) {
+                    runCatching { conn.rollback() }
+                    throw e
+                } finally {
+                    runCatching { conn.autoCommit = true }
+                }
+            }
+        } catch (e: Exception) {
+            System.err.println("NEON DB ACCOUNT DELETE ERROR: ${e.message}")
             false
         }
     }
@@ -1323,10 +1368,10 @@ object AgoraTokenGenerator {
 }
 
 // ============================================================
-// === END OF Main.kt — BATCH 1 OF 2 (PASTE BATCH 2 BELOW)  ===
+// === END OF Main.kt — BATCH 1 OF 3 (PASTE BATCH 2 BELOW)  ===
 // ============================================================
 // ============================================================
-// === START OF Main.kt — BATCH 2 OF 2 (PASTE BELOW BATCH 1) ==
+// === START OF Main.kt — BATCH 2 OF 3 (PASTE BELOW B1)     ===
 // ============================================================
 
 // --- MULTI-TENANT MOTHER MAINFRAME STATE (NEON POSTGRES + JSON FALLBACK) ---
@@ -1571,6 +1616,56 @@ suspend fun persistArchiveNotesUpdate(
         )
     } else {
         saveLocalFallbackJson()
+    }
+}
+
+// GOOGLE PLAY MANDATORY COMPLIANCE: ATOMIC IN-MEMORY + NEON ACCOUNT & DATA PURGE
+suspend fun permanentlyDeleteHostAccount(account: HostAccount) {
+    val targetEmail = account.email
+
+    // 1. Terminate any live rooms owned by this organization without creating new archives
+    val ownedRooms = activeRooms.values.filter { it.hostEmail == targetEmail }
+    for (room in ownedRooms) {
+        synchronized(room) {
+            room.isActive = false
+            room.archived = true
+        }
+        for (p in room.participants) {
+            runCatching {
+                p.session.send(Frame.Text("CUTOFF:HOST_ACCOUNT_DELETED"))
+                p.session.close(CloseReason(CloseReason.Codes.NORMAL, "Host account deleted"))
+            }
+        }
+        room.participants.clear()
+        activeRooms.remove(room.code)
+    }
+
+    // 2. Disconnect all active dashboard WebSocket sessions for this host
+    for (ws in account.dashboardSessions) {
+        runCatching {
+            ws.close(CloseReason(CloseReason.Codes.NORMAL, "Account deleted"))
+        }
+        allConnectedDashboards.remove(ws)
+    }
+    account.dashboardSessions.clear()
+
+    // 3. Remove account from live memory and redact email PII in cached payment references
+    hostAccounts.remove(targetEmail)
+    synchronized(paymentLock) {
+        for ((ref, tx) in paymentTransactions) {
+            if (tx.hostEmail == targetEmail) {
+                paymentTransactions[ref] = tx.copy(hostEmail = "REDACTED")
+            }
+        }
+    }
+
+    // 4. Permanently delete account, schedules, purchase logs, and archives in Neon PostgreSQL (or JSON fallback)
+    withContext(Dispatchers.IO) {
+        if (NeonDatabase.isConnected) {
+            NeonDatabase.deleteHostAccountCompletely(targetEmail)
+        } else {
+            saveLocalFallbackJson()
+        }
     }
 }
 
@@ -2267,6 +2362,33 @@ fun main() {
                     call.respond(HttpStatusCode.OK, buildHostStateResponse(account))
                 }
 
+                // GOOGLE PLAY MANDATORY COMPLIANCE: IN-APP PERMANENT HOST ACCOUNT & DATA DELETION
+                post("/api/host/delete-account") {
+                    val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
+                    val ip = call.clientIpAddress()
+                    val retryAfterSec = SlidingWindowRateLimiter.checkAndRecord("del-app:$ip", 5, 900_000L)
+                    if (retryAfterSec > 0L) {
+                        call.response.header(HttpHeaders.RetryAfter, retryAfterSec.toString())
+                        call.respond(
+                            HttpStatusCode.TooManyRequests,
+                            MessageResponse("TOO MANY DELETION ATTEMPTS. WAIT ${retryAfterSec}S.")
+                        )
+                        return@post
+                    }
+
+                    val req = call.receive<DeleteHostAccountRequest>()
+                    val passwordValid = withContext(Dispatchers.Default) {
+                        PasswordHasher.verify(req.password, account.password)
+                    }
+                    if (!passwordValid) {
+                        call.respond(HttpStatusCode.Unauthorized, MessageResponse("INCORRECT PASSWORD — DELETION CANCELED."))
+                        return@post
+                    }
+
+                    permanentlyDeleteHostAccount(account)
+                    call.respond(HttpStatusCode.OK, MessageResponse("ACCOUNT & ASSOCIATED DATA PERMANENTLY DELETED."))
+                }
+
                 get("/api/archives") {
                     val account = call.currentHost() ?: return@get call.respond(HttpStatusCode.Unauthorized)
                     call.respond(HttpStatusCode.OK, account.archivedSessions.take(50))
@@ -2723,6 +2845,181 @@ fun main() {
                 }
             }
 
+// ============================================================
+// === END OF Main.kt — BATCH 2 OF 3 (PASTE BATCH 3 BELOW)  ===
+// ============================================================
+// ============================================================
+// === START OF Main.kt — BATCH 3 OF 3 (PASTE BELOW B2)     ===
+// ============================================================
+
+            // GOOGLE PLAY MANDATORY COMPLIANCE: PUBLIC PRIVACY POLICY PAGE
+            get("/privacy") {
+                val html = """
+                    <!DOCTYPE html>
+                    <html lang="en">
+                    <head>
+                        <meta charset="UTF-8" />
+                        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+                        <title>Fellowship • Privacy Policy</title>
+                        <style>
+                            body { background: #04060A; color: #FFFFFF; font-family: Arial, sans-serif; margin: 0; padding: 28px 16px; line-height: 1.65; }
+                            .wrap { max-width: 780px; margin: 0 auto; background: #0A0F1A; border: 1.5px solid #00F0FF; border-radius: 24px; padding: 32px; box-shadow: 0 0 36px rgba(0, 240, 255, 0.14); }
+                            h1 { color: #00F0FF; font-size: 20px; letter-spacing: 3px; margin: 0 0 6px 0; }
+                            .sub { color: #00E676; font-size: 11px; letter-spacing: 2px; font-weight: bold; margin-bottom: 24px; }
+                            h2 { color: #00F0FF; font-size: 13px; letter-spacing: 2px; margin-top: 24px; margin-bottom: 8px; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 6px; }
+                            p, li { color: #C5D1E0; font-size: 13px; }
+                            ul { padding-left: 20px; }
+                            a { color: #00E676; text-decoration: none; font-weight: bold; }
+                            .box { background: #04060A; border: 1px solid rgba(0,230,118,0.4); border-radius: 14px; padding: 14px 16px; margin-top: 18px; }
+                        </style>
+                    </head>
+                    <body>
+                        <div class="wrap">
+                            <h1>FELLOWSHIP PRIVACY POLICY</h1>
+                            <div class="sub">PACKAGE: zw.co.fellowship.app  •  EFFECTIVE: DECEMBER 2026</div>
+
+                            <p>Fellowship provides host-sponsored audio and video conferencing for organizations and their invited guests. This Privacy Policy explains what data we collect, why we collect it, which service providers process it, and how you can permanently delete your account and data.</p>
+
+                            <h2>1. INFORMATION WE COLLECT</h2>
+                            <ul>
+                                <li><b>Host Account Details:</b> Organization name, email address, and a salted PBKDF2-HMAC-SHA256 cryptographic hash of your password (we never store plaintext passwords).</li>
+                                <li><b>Guest Session Details:</b> Guests do not create accounts. Guests enter a 6-digit access code and a chosen display name to join a Host-sponsored room.</li>
+                                <li><b>Camera, Microphone &amp; Bluetooth Audio:</b> Accessed strictly during active audio/video rooms with your explicit device permission.</li>
+                                <li><b>In-Room Chat &amp; Session Metadata:</b> Room titles, attendee display names, in-room text messages, session duration, and sponsored data consumption (MB) saved to the Host's session archive.</li>
+                                <li><b>Optional AI Scribe Audio:</b> Only when a Host explicitly turns on <b>AI Scribe</b> during a live session (indicated by a visible live recording badge to all participants), mixed session audio is uploaded once the call ends to generate an executive summary and verbatim transcript.</li>
+                                <li><b>Voluntary Payments:</b> When a Host tops up Vault Liquidity via Paynow Zimbabwe, we record transaction references, payment method, and deposit amounts. Fellowship does not store card numbers, EcoCash PINs, or OneMoney PINs.</li>
+                            </ul>
+
+                            <h2>2. HOW WE USE DATA &amp; SERVICE PROVIDERS</h2>
+                            <ul>
+                                <li><b>Agora RTC:</b> Routes encrypted real-time audio and video streams during live meetings.</li>
+                                <li><b>Google Gemini API:</b> Processes uploaded session audio and speaker timelines solely when the Host enables optional AI Scribe transcription.</li>
+                                <li><b>Paynow Zimbabwe:</b> Processes voluntary Host liquidity deposits via Web Checkout, InnBucks, EcoCash, or OneMoney.</li>
+                                <li><b>Cloud Infrastructure (Render &amp; Neon PostgreSQL):</b> Securely hosts authentication, live room signaling, bandwidth metering, scheduled sessions, and Host archives over TLS/HTTPS.</li>
+                            </ul>
+                            <p>We never sell personal data or display third-party advertising.</p>
+
+                            <h2>3. DATA RETENTION &amp; DELETION</h2>
+                            <ul>
+                                <li><b>Session Dossiers:</b> Archived session dossiers remain accessible to the Host until manually deleted inside the app.</li>
+                                <li><b>Permanent Account Deletion:</b> Hosts can permanently delete their account, active/scheduled rooms, chat logs, and archived dossiers at any time inside the Fellowship app under <b>Dashboard → Privacy &amp; Account Settings</b>, or online at <a href="$PUBLIC_BASE_URL/delete-account">$PUBLIC_BASE_URL/delete-account</a>.</li>
+                                <li><b>Financial Compliance Records:</b> Minimal anonymized Paynow transaction references (with your email redacted) may be retained solely as required for financial audit and tax compliance.</li>
+                            </ul>
+
+                            <div class="box">
+                                <p style="margin:0;"><b>Privacy &amp; Support Contact:</b> <a href="mailto:$SUPPORT_EMAIL">$SUPPORT_EMAIL</a><br/>
+                                <b>Web Account Deletion Portal:</b> <a href="$PUBLIC_BASE_URL/delete-account">$PUBLIC_BASE_URL/delete-account</a></p>
+                            </div>
+                        </div>
+                    </body>
+                    </html>
+                """.trimIndent()
+                call.respondText(html, ContentType.Text.Html)
+            }
+
+            // GOOGLE PLAY MANDATORY COMPLIANCE: PUBLIC WEB ACCOUNT DELETION PORTAL
+            fun renderDeleteAccountPage(statusBanner: String? = null, isSuccess: Boolean = false): String {
+                val bannerHtml = if (!statusBanner.isNullOrBlank()) {
+                    val borderColor = if (isSuccess) "#00E676" else "#FF3366"
+                    val bgColor = if (isSuccess) "rgba(0,230,118,0.12)" else "rgba(255,51,102,0.14)"
+                    """<div class="banner" style="border-color:$borderColor;background:$bgColor;color:$borderColor;">$statusBanner</div>"""
+                } else ""
+
+                return """
+                    <!DOCTYPE html>
+                    <html lang="en">
+                    <head>
+                        <meta charset="UTF-8" />
+                        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+                        <title>Fellowship • Delete Account &amp; Data</title>
+                        <style>
+                            body { background: #04060A; color: #FFFFFF; font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 20px; }
+                            .card { background: #0A0F1A; border: 2px solid #FF3366; border-radius: 24px; padding: 30px; width: 460px; max-width: 100%; box-shadow: 0 0 36px rgba(255, 51, 102, 0.16); }
+                            h1 { color: #FF3366; font-size: 18px; letter-spacing: 2.5px; margin: 0 0 6px 0; }
+                            .sub { color: #8B9EB7; font-size: 11px; letter-spacing: 1.5px; margin-bottom: 18px; }
+                            p, li { color: #C5D1E0; font-size: 12px; line-height: 1.55; }
+                            ul { padding-left: 18px; margin: 10px 0 18px 0; }
+                            label { display: block; font-size: 10px; color: #00F0FF; letter-spacing: 1.8px; margin: 12px 0 6px 0; font-weight: bold; }
+                            input { width: 100%; box-sizing: border-box; padding: 13px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.2); background: #04060A; color: #FFFFFF; font-size: 14px; }
+                            button { width: 100%; margin-top: 20px; padding: 14px; border-radius: 28px; border: none; background: linear-gradient(90deg, #FF3366, #D50032); color: #FFFFFF; font-weight: 900; letter-spacing: 1.5px; cursor: pointer; font-size: 12px; }
+                            .banner { border: 1.5px solid; border-radius: 14px; padding: 12px 14px; font-size: 12px; font-weight: bold; margin-bottom: 16px; text-align: center; }
+                            .links { margin-top: 18px; text-align: center; font-size: 11px; color: #8B9EB7; }
+                            a { color: #00F0FF; text-decoration: none; font-weight: bold; }
+                        </style>
+                    </head>
+                    <body>
+                        <div class="card">
+                            <h1>DELETE FELLOWSHIP ACCOUNT</h1>
+                            <div class="sub">PERMANENT ACCOUNT &amp; ASSOCIATED DATA REMOVAL</div>
+                            $bannerHtml
+                            <p>Verify your Host credentials below to permanently delete your Fellowship organization account. This action is immediate and irreversible.</p>
+                            <ul>
+                                <li><b>Deleted immediately:</b> Host account profile, password hash, active/scheduled rooms, bandwidth allocation history, chat transcripts, and archived AI Scribe dossiers.</li>
+                                <li><b>Anonymized for compliance:</b> Paynow transaction reference IDs and amounts have your email address permanently replaced with <code>REDACTED</code>.</li>
+                            </ul>
+                            <form method="POST" action="/delete-account">
+                                <label for="email">HOST ACCOUNT EMAIL</label>
+                                <input id="email" name="email" type="email" required placeholder="organization@domain.co.zw" />
+                                <label for="password">ACCOUNT PASSWORD</label>
+                                <input id="password" name="password" type="password" required placeholder="Enter your password" />
+                                <button type="submit">PERMANENTLY DELETE ACCOUNT &amp; DATA</button>
+                            </form>
+                            <div class="links">
+                                <a href="/privacy">View Privacy Policy</a>  •  Need help? <a href="mailto:$SUPPORT_EMAIL">$SUPPORT_EMAIL</a>
+                            </div>
+                        </div>
+                    </body>
+                    </html>
+                """.trimIndent()
+            }
+
+            get("/delete-account") {
+                call.respondText(renderDeleteAccountPage(), ContentType.Text.Html)
+            }
+
+            post("/delete-account") {
+                val ip = call.clientIpAddress()
+                val retryAfterSec = SlidingWindowRateLimiter.checkAndRecord("del-web:$ip", 5, 900_000L)
+                if (retryAfterSec > 0L) {
+                    call.response.header(HttpHeaders.RetryAfter, retryAfterSec.toString())
+                    call.respondText(
+                        renderDeleteAccountPage("Too many deletion attempts. Please wait ${retryAfterSec}s and try again.", false),
+                        ContentType.Text.Html,
+                        HttpStatusCode.TooManyRequests
+                    )
+                    return@post
+                }
+
+                val params = call.receiveParameters()
+                val email = params["email"].orEmpty().trim().lowercase(Locale.US)
+                val password = params["password"].orEmpty()
+
+                val account = hostAccounts[email]
+                val passwordValid = if (account != null) {
+                    withContext(Dispatchers.Default) {
+                        PasswordHasher.verify(password, account.password)
+                    }
+                } else {
+                    false
+                }
+
+                if (account == null || !passwordValid) {
+                    call.respondText(
+                        renderDeleteAccountPage("Invalid email or password. Account was not deleted.", false),
+                        ContentType.Text.Html,
+                        HttpStatusCode.Unauthorized
+                    )
+                    return@post
+                }
+
+                permanentlyDeleteHostAccount(account)
+                call.respondText(
+                    renderDeleteAccountPage("Your Fellowship Host account and all associated sessions, schedules, and dossiers have been permanently deleted.", true),
+                    ContentType.Text.Html,
+                    HttpStatusCode.OK
+                )
+            }
+
             // PILLAR 4: PUBLIC PAYNOW SERVER-TO-SERVER RESULT CALLBACK (SHA-512 VERIFIED)
             post("/api/payments/paynow/callback") {
                 if (!isPaynowConfigured()) {
@@ -2756,6 +3053,9 @@ fun main() {
             // PILLAR 4: PUBLIC PAYNOW BROWSER RETURN PAGE
             get("/payment-return") {
                 val ref = call.request.queryParameters["ref"].orEmpty()
+                    .replace("<", "")
+                    .replace(">", "")
+                    .take(64)
                 val html = """
                     <!DOCTYPE html>
                     <html>
@@ -3400,6 +3700,7 @@ fun main() {
 @Serializable data class BalanceResponse(val balance: String)
 @Serializable data class TariffRequest(val pricePerGb: Double)
 @Serializable data class DrainOrgRequest(val email: String)
+@Serializable data class DeleteHostAccountRequest(val password: String)
 
 @Serializable
 data class TopUpPoolRequest(
@@ -3548,5 +3849,5 @@ data class AdminOverviewResponse(
 )
 
 // ============================================================
-// === END OF Main.kt — BATCH 2 OF 2 (COMPLETE Main.kt)     ===
+// === END OF Main.kt — BATCH 3 OF 3 (COMPLETE Main.kt)     ===
 // ============================================================
