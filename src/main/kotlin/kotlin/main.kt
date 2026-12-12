@@ -54,7 +54,7 @@ import kotlin.math.roundToLong
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 
-// --- CLOUD, AGORA, PAYNOW, AI SCRIBE, COMPLIANCE & NEON CONFIGURATION (READ FROM RENDER ENV VARS) ---
+// --- CLOUD, AGORA, PAYNOW, AI SCRIBE, BREVO, COMPLIANCE & NEON CONFIGURATION (READ FROM RENDER ENV VARS) ---
 val PUBLIC_BASE_URL: String = (System.getenv("PUBLIC_BASE_URL") ?: "https://fellowship-backend-1-j56v.onrender.com").trimEnd('/')
 val SUPPORT_EMAIL: String = System.getenv("SUPPORT_EMAIL")?.trim().orEmpty().ifBlank { "support@fellowship.co.zw" }
 val AGORA_APP_ID: String = System.getenv("AGORA_APP_ID") ?: "4754cb0871bb457086d719ddb5aa163c"
@@ -79,6 +79,10 @@ val GEMINI_MODEL: String = System.getenv("GEMINI_MODEL")?.trim().orEmpty().ifBla
 val GEMINI_FALLBACK_MODEL: String = System.getenv("GEMINI_FALLBACK_MODEL")?.trim().orEmpty().ifBlank { "gemini-3.8-flash" }
 val GEMINI_LITE_FALLBACK_MODEL: String = System.getenv("GEMINI_LITE_FALLBACK_MODEL")?.trim().orEmpty().ifBlank { "gemini-3.5-flash-lite" }
 
+// Brevo Transactional Email API (Password Recovery OTPs via HTTPS — bypasses Render SMTP blocks)
+val BREVO_API_KEY: String = System.getenv("BREVO_API_KEY")?.trim().orEmpty()
+val BREVO_SENDER_NAME: String = System.getenv("BREVO_SENDER_NAME")?.trim().orEmpty().ifBlank { "Fellowship Support" }
+
 // Production cutover switches (set STARTING_LIQUIDITY_USD=0.0 and STARTING_POOL_MB=0.0 on Render when going live)
 val STARTING_LIQUIDITY_USD: Double = System.getenv("STARTING_LIQUIDITY_USD")?.toDoubleOrNull() ?: 10_000_000_000.00
 val STARTING_POOL_MB: Double = System.getenv("STARTING_POOL_MB")?.toDoubleOrNull() ?: 1024.0
@@ -97,6 +101,8 @@ fun isPaynowConfigured(): Boolean {
 }
 
 fun isAiScribeConfigured(): Boolean = GEMINI_API_KEY.isNotBlank()
+
+fun isBrevoConfigured(): Boolean = BREVO_API_KEY.isNotBlank()
 
 fun nowCat(pattern: String): String {
     return SimpleDateFormat(pattern, Locale.US).apply {
@@ -128,6 +134,78 @@ fun mergeDeduplicatedAttendees(existing: List<String>, extras: List<String>): Li
         }
     }
     return result
+}
+
+// --- BREVO HTTPS TRANSACTIONAL EMAIL GATEWAY (OTP PASSWORD RECOVERY) ---
+object BrevoEmailGateway {
+    private const val ENDPOINT = "https://api.brevo.com/v3/smtp/email"
+
+    suspend fun sendPasswordResetOtp(
+        toEmail: String,
+        companyName: String,
+        otpCode: String
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        if (BREVO_API_KEY.isBlank()) {
+            return@withContext false to "BREVO_API_KEY not configured on server."
+        }
+
+        val htmlBody = """
+            <div style="background:#04060A;color:#FFFFFF;font-family:Arial,sans-serif;padding:28px;border-radius:16px;max-width:480px;margin:0 auto;border:1px solid #00F0FF;">
+              <h2 style="color:#00F0FF;letter-spacing:3px;margin:0 0 8px 0;">FELLOWSHIP VAULT</h2>
+              <p style="color:#8B9EB7;font-size:12px;margin:0 0 20px 0;">PASSWORD RECOVERY REQUEST FOR <b>$companyName</b></p>
+              <p style="color:#C5D1E0;font-size:14px;line-height:1.5;">Use this 6-digit one-time code in the Fellowship app to reset your organization passphrase. It expires in <b>15 minutes</b>.</p>
+              <div style="background:#0A0F1A;border:2px solid #00E676;border-radius:12px;padding:18px;text-align:center;margin:20px 0;">
+                <span style="font-size:32px;font-weight:900;letter-spacing:10px;color:#00E676;">$otpCode</span>
+              </div>
+              <p style="color:#8B9EB7;font-size:11px;margin:0;">If you did not request this reset, you can safely ignore this email.</p>
+            </div>
+        """.trimIndent()
+
+        val payloadBytes = buildJsonObject {
+            putJsonObject("sender") {
+                put("name", BREVO_SENDER_NAME)
+                put("email", SUPPORT_EMAIL)
+            }
+            putJsonArray("to") {
+                addJsonObject {
+                    put("email", toEmail)
+                    put("name", companyName)
+                }
+            }
+            put("subject", "Fellowship Reset Code: $otpCode")
+            put("htmlContent", htmlBody)
+            put("textContent", "Fellowship Vault password reset code for $companyName: $otpCode (valid for 15 minutes).")
+        }.toString().toByteArray(Charsets.UTF_8)
+
+        try {
+            val conn = (URL(ENDPOINT).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 20_000
+                readTimeout = 25_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("api-key", BREVO_API_KEY)
+            }
+            conn.outputStream.use { it.write(payloadBytes) }
+
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val resp = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            conn.disconnect()
+
+            if (code in 200..299) {
+                println("BREVO OTP SENT: to=$toEmail http=$code")
+                true to "OTP dispatched."
+            } else {
+                System.err.println("BREVO OTP FAILED: http=$code body=${resp.take(300)}")
+                false to "Email gateway rejected request (HTTP $code)."
+            }
+        } catch (e: Exception) {
+            System.err.println("BREVO OTP ERROR: ${e.message}")
+            false to "Email gateway connection error."
+        }
+    }
 }
 
 // --- PHASE 1 PUSH 2: SALTED PASSWORD HASHER (PBKDF2-HMAC-SHA256, 120K ITERATIONS) ---
@@ -1459,6 +1537,56 @@ val allConnectedDashboards = CopyOnWriteArraySet<DefaultWebSocketServerSession>(
 val activeRooms = ConcurrentHashMap<String, SponsoredRoom>()
 val paymentTransactions = ConcurrentHashMap<String, PaynowTransactionRecord>()
 
+// --- PASSWORD RECOVERY OTP STORE (SHA-256 HASHED, 15-MIN EXPIRY, MAX 5 ATTEMPTS) ---
+data class PasswordResetOtp(
+    val codeHash: ByteArray,
+    val expiresAtMs: Long,
+    @Volatile var attempts: Int = 0
+)
+
+val passwordResetOtps = ConcurrentHashMap<String, PasswordResetOtp>()
+private val otpRandom = SecureRandom()
+
+private fun sha256Bytes(input: String): ByteArray =
+    MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+
+fun issuePasswordResetOtp(email: String): String {
+    val cleanEmail = email.trim().lowercase(Locale.US)
+    val code = (otpRandom.nextInt(900_000) + 100_000).toString()
+    passwordResetOtps[cleanEmail] = PasswordResetOtp(
+        codeHash = sha256Bytes("$cleanEmail:$code"),
+        expiresAtMs = System.currentTimeMillis() + 900_000L, // 15 minutes
+        attempts = 0
+    )
+    return code
+}
+
+fun verifyAndConsumeResetOtp(email: String, rawCode: String): Pair<Boolean, String> {
+    val cleanEmail = email.trim().lowercase(Locale.US)
+    val cleanCode = rawCode.trim()
+    val entry = passwordResetOtps[cleanEmail]
+        ?: return false to "NO ACTIVE RESET CODE. REQUEST A NEW ONE."
+
+    if (System.currentTimeMillis() > entry.expiresAtMs) {
+        passwordResetOtps.remove(cleanEmail)
+        return false to "RESET CODE EXPIRED. REQUEST A NEW ONE."
+    }
+
+    val expected = sha256Bytes("$cleanEmail:$cleanCode")
+    val matches = MessageDigest.isEqual(expected, entry.codeHash)
+    if (!matches) {
+        entry.attempts += 1
+        if (entry.attempts >= 5) {
+            passwordResetOtps.remove(cleanEmail)
+            return false to "TOO MANY WRONG CODES. REQUEST A NEW ONE."
+        }
+        return false to "INVALID 6-DIGIT CODE (${5 - entry.attempts} ATTEMPTS LEFT)."
+    }
+
+    passwordResetOtps.remove(cleanEmail)
+    return true to "VERIFIED"
+}
+
 @Serializable
 data class ServerPurchaseLog(
     val timestamp: String,
@@ -1651,6 +1779,7 @@ suspend fun permanentlyDeleteHostAccount(account: HostAccount) {
 
     // 3. Remove account from live memory and redact email PII in cached payment references
     hostAccounts.remove(targetEmail)
+    passwordResetOtps.remove(targetEmail)
     synchronized(paymentLock) {
         for ((ref, tx) in paymentTransactions) {
             if (tx.hostEmail == targetEmail) {
@@ -2340,6 +2469,112 @@ fun main() {
                 } else {
                     call.respond(HttpStatusCode.Unauthorized, MessageResponse("INVALID CREDENTIALS"))
                 }
+            }
+
+            // 2B. SELF-SERVICE PASSWORD RECOVERY (BREVO HTTPS OTP + RATE LIMITING)
+            post("/api/auth/forgot-password") {
+                val ip = call.clientIpAddress()
+                val ipWait = SlidingWindowRateLimiter.checkAndRecord("forgot-ip:$ip", 5, 900_000L)
+                if (ipWait > 0L) {
+                    call.response.header(HttpHeaders.RetryAfter, ipWait.toString())
+                    call.respond(
+                        HttpStatusCode.TooManyRequests,
+                        MessageResponse("TOO MANY RESET REQUESTS. WAIT ${ipWait}S AND RETRY.")
+                    )
+                    return@post
+                }
+
+                val req = call.receive<ForgotPasswordRequest>()
+                val email = req.email.trim().lowercase(Locale.US)
+                if (email.isBlank() || !email.contains("@")) {
+                    call.respond(HttpStatusCode.BadRequest, MessageResponse("ENTER A VALID ORGANIZATION EMAIL."))
+                    return@post
+                }
+
+                val emailWait = SlidingWindowRateLimiter.checkAndRecord("forgot-email:$email", 3, 900_000L)
+                if (emailWait > 0L) {
+                    call.response.header(HttpHeaders.RetryAfter, emailWait.toString())
+                    call.respond(
+                        HttpStatusCode.TooManyRequests,
+                        MessageResponse("RESET CODE ALREADY SENT. WAIT ${emailWait}S BEFORE REQUESTING ANOTHER.")
+                    )
+                    return@post
+                }
+
+                val account = hostAccounts[email]
+                if (account == null) {
+                    // Generic response prevents account-enumeration attacks
+                    call.respond(
+                        HttpStatusCode.OK,
+                        MessageResponse("IF THAT ORGANIZATION EMAIL IS REGISTERED, A 6-DIGIT CODE HAS BEEN SENT.")
+                    )
+                    return@post
+                }
+
+                val otpCode = issuePasswordResetOtp(email)
+                val (sent, errMsg) = BrevoEmailGateway.sendPasswordResetOtp(
+                    toEmail = account.email,
+                    companyName = account.companyName,
+                    otpCode = otpCode
+                )
+
+                if (sent) {
+                    call.respond(
+                        HttpStatusCode.OK,
+                        MessageResponse("6-DIGIT RESET CODE SENT TO $email (VALID 15 MIN).")
+                    )
+                } else {
+                    call.respond(
+                        HttpStatusCode.BadGateway,
+                        MessageResponse("EMAIL DELIVERY UNAVAILABLE ($errMsg). CONTACT $SUPPORT_EMAIL FOR A MANUAL RESET CODE.")
+                    )
+                }
+            }
+
+            post("/api/auth/reset-password") {
+                val ip = call.clientIpAddress()
+                val retryAfterSec = SlidingWindowRateLimiter.checkAndRecord("reset-ip:$ip", 10, 900_000L)
+                if (retryAfterSec > 0L) {
+                    call.response.header(HttpHeaders.RetryAfter, retryAfterSec.toString())
+                    call.respond(
+                        HttpStatusCode.TooManyRequests,
+                        MessageResponse("TOO MANY RESET ATTEMPTS. WAIT ${retryAfterSec}S.")
+                    )
+                    return@post
+                }
+
+                val req = call.receive<ResetPasswordRequest>()
+                val email = req.email.trim().lowercase(Locale.US)
+                val code = req.code.trim()
+                val newPassword = req.newPassword.trim()
+
+                if (email.isBlank() || code.length != 6 || newPassword.length < 4) {
+                    call.respond(
+                        HttpStatusCode.BadRequest,
+                        MessageResponse("VALID EMAIL, 6-DIGIT CODE, AND 4+ CHAR NEW PASSPHRASE REQUIRED.")
+                    )
+                    return@post
+                }
+
+                val account = hostAccounts[email]
+                if (account == null) {
+                    call.respond(HttpStatusCode.Unauthorized, MessageResponse("INVALID EMAIL OR RESET CODE."))
+                    return@post
+                }
+
+                val (ok, msg) = verifyAndConsumeResetOtp(email, code)
+                if (!ok) {
+                    call.respond(HttpStatusCode.Unauthorized, MessageResponse(msg))
+                    return@post
+                }
+
+                val newHash = withContext(Dispatchers.Default) { PasswordHasher.hash(newPassword) }
+                synchronized(account) {
+                    account.password = newHash
+                }
+                persistAccount(account)
+                pushStateToOrganization(account, "ORGANIZATION PASSPHRASE UPDATED VIA RECOVERY")
+                call.respond(HttpStatusCode.OK, MessageResponse("PASSPHRASE RESET SUCCESSFUL. YOU MAY NOW LOG IN."))
             }
 
             // 3. ISOLATED PER-ORGANIZATION HOST ENDPOINTS
@@ -3504,6 +3739,7 @@ fun main() {
                             autoMintEnabled = isAutoTokenMintingEnabled(),
                             paynowEnabled = isPaynowConfigured(),
                             aiScribeEnabled = isAiScribeConfigured(),
+                            brevoEnabled = isBrevoConfigured(),
                             securityHardened = true,
                             dbMode = if (NeonDatabase.isConnected) "NEON POSTGRES" else "LOCAL JSON",
                             globalTariffPerGbUsd = globalTariffPerGbUsd,
@@ -3522,7 +3758,7 @@ fun main() {
                             <title>FELLOWSHIP • PRODUCER MOTHER COMMAND HOUSE</title>
                             <style>
                                 body { background: #04060A; color: #FFFFFF; font-family: Arial, sans-serif; display: flex; justify-content: center; padding: 36px 16px; margin: 0; }
-                                .card { background: #0A0F1A; border: 2px solid #00F0FF; border-radius: 24px; padding: 32px; width: 960px; max-width: 100%; box-shadow: 0 0 40px rgba(0, 240, 255, 0.2); }
+                                .card { background: #0A0F1A; border: 2px solid #00F0FF; border-radius: 24px; padding: 32px; width: 980px; max-width: 100%; box-shadow: 0 0 40px rgba(0, 240, 255, 0.2); }
                                 h1 { color: #00F0FF; font-size: 20px; letter-spacing: 4px; margin: 0 0 6px 0; }
                                 p { color: #8B9EB7; font-size: 11px; letter-spacing: 2px; margin: 0 0 22px 0; }
                                 .banner { background: #04060A; border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; padding: 14px 18px; margin-bottom: 22px; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
@@ -3530,7 +3766,8 @@ fun main() {
                                 .row { display: flex; gap: 12px; margin-bottom: 18px; }
                                 input { flex: 1; padding: 14px; border-radius: 12px; border: 1px solid #00F0FF; background: #04060A; color: #FFFFFF; font-size: 18px; font-weight: bold; }
                                 button { padding: 14px 22px; border-radius: 30px; border: none; background: linear-gradient(90deg, #00F0FF, #0038FF); color: #04060A; font-weight: 900; letter-spacing: 1.5px; cursor: pointer; font-size: 12px; }
-                                .mini-danger { background: transparent; border: 1px solid #FF3366; color: #FF3366; padding: 8px 12px; font-size: 10px; border-radius: 18px; cursor: pointer; }
+                                .mini-danger { background: transparent; border: 1px solid #FF3366; color: #FF3366; padding: 8px 12px; font-size: 10px; border-radius: 18px; cursor: pointer; margin-right: 4px; }
+                                .mini-cyan { background: transparent; border: 1px solid #00F0FF; color: #00F0FF; padding: 8px 12px; font-size: 10px; border-radius: 18px; cursor: pointer; }
                                 table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 12px; }
                                 th, td { text-align: left; padding: 12px 10px; border-bottom: 1px solid rgba(255,255,255,0.08); }
                                 th { color: #8B9EB7; font-size: 10px; letter-spacing: 2px; }
@@ -3540,11 +3777,12 @@ fun main() {
                         <body>
                             <div class="card">
                                 <h1>MOTHER COMMAND HOUSE</h1>
-                                <p>GLOBAL PRODUCER CONTROL • PASSWORD PROTECTED • PBKDF2 + RATE-LIMITED</p>
+                                <p>GLOBAL PRODUCER CONTROL • PASSWORD PROTECTED • PBKDF2 + BREVO OTP + RATE-LIMITED</p>
                                 <div class="banner">
                                     <div id="tokenEngineBadge">AGORA: LOADING...</div>
                                     <div id="paynowBadge">PAYNOW: LOADING...</div>
                                     <div id="aiScribeBadge">AI SCRIBE: LOADING...</div>
+                                    <div id="brevoBadge">BREVO: LOADING...</div>
                                     <div id="secBadge">SECURITY: LOADING...</div>
                                     <div id="dbBadge">DB: LOADING...</div>
                                     <div id="countsBadge">ORGS: 0 | DEVICES: 0</div>
@@ -3563,7 +3801,7 @@ fun main() {
                                             <th>DATA SHIELD</th>
                                             <th>ACTIVE ROOM</th>
                                             <th>GUESTS</th>
-                                            <th>ENFORCEMENT</th>
+                                            <th>ENFORCEMENT &amp; RECOVERY</th>
                                         </tr>
                                     </thead>
                                     <tbody id="orgTableBody"></tbody>
@@ -3584,6 +3822,9 @@ fun main() {
                                         const aiBadge = data.aiScribeEnabled
                                             ? '<span style="color:#00E676;font-weight:bold">ARMED</span>'
                                             : '<span style="color:#FFB300;font-weight:bold">ADD GEMINI_API_KEY</span>';
+                                        const brevoBadge = data.brevoEnabled
+                                            ? '<span style="color:#00E676;font-weight:bold">ARMED</span>'
+                                            : '<span style="color:#FFB300;font-weight:bold">ADD BREVO_API_KEY</span>';
                                         const secBadge = data.securityHardened
                                             ? '<span style="color:#00E676;font-weight:bold">PBKDF2 + RATE LIMIT</span>'
                                             : '<span style="color:#FFB300;font-weight:bold">BASIC</span>';
@@ -3593,6 +3834,7 @@ fun main() {
                                         document.getElementById('tokenEngineBadge').innerHTML = 'AGORA: ' + badge;
                                         document.getElementById('paynowBadge').innerHTML = 'PAYNOW: ' + pnBadge;
                                         document.getElementById('aiScribeBadge').innerHTML = 'AI SCRIBE: ' + aiBadge;
+                                        document.getElementById('brevoBadge').innerHTML = 'BREVO: ' + brevoBadge;
                                         document.getElementById('secBadge').innerHTML = 'SECURITY: ' + secBadge;
                                         document.getElementById('dbBadge').innerHTML = 'DB: ' + dbBadge;
                                         document.getElementById('countsBadge').innerHTML =
@@ -3607,7 +3849,10 @@ fun main() {
                                                 '<td style="color:#00E676;font-weight:bold">' + org.dataPoolMbFormatted + ' MB</td>' +
                                                 '<td style="color:#00F0FF;font-weight:bold">' + org.activeRoomCode + '</td>' +
                                                 '<td style="color:#FFFFFF;font-weight:bold">' + org.connectedGuests + '</td>' +
-                                                '<td><button class="mini-danger" onclick="drainOrg(\'' + org.email + '\')">TEST 0 MB CUTOFF</button></td>' +
+                                                '<td>' +
+                                                    '<button class="mini-danger" onclick="drainOrg(\'' + org.email + '\')">TEST 0 MB CUTOFF</button>' +
+                                                    '<button class="mini-cyan" onclick="issueReset(\'' + org.email + '\')">RESET CODE</button>' +
+                                                '</td>' +
                                                 '</tr>';
                                         }
                                         document.getElementById('orgTableBody').innerHTML = rowsHtml;
@@ -3645,6 +3890,17 @@ fun main() {
                                     const data = await res.json();
                                     document.getElementById('statusText').innerText = data.message;
                                     refreshOverview();
+                                }
+
+                                async function issueReset(email) {
+                                    const res = await fetch('/api/admin/issue-reset-code', {
+                                        method: 'POST',
+                                        credentials: 'same-origin',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({ email: email })
+                                    });
+                                    const data = await res.json();
+                                    document.getElementById('statusText').innerText = data.message || 'RESET CODE FAILED';
                                 }
 
                                 refreshOverview();
@@ -3688,6 +3944,22 @@ fun main() {
                         call.respond(HttpStatusCode.OK, MessageResponse("${account.companyName} SHIELD DRAINED TO 0.00 MB"))
                     }
                 }
+
+                // COMMAND HOUSE FAILOVER: MANUALLY ISSUE A 6-DIGIT RESET CODE IF CLIENT EMAIL IS FIREWALLED
+                post("/api/admin/issue-reset-code") {
+                    val req = call.receive<DrainOrgRequest>()
+                    val email = req.email.trim().lowercase(Locale.US)
+                    val account = hostAccounts[email]
+                    if (account == null) {
+                        call.respond(HttpStatusCode.NotFound, MessageResponse("ORGANIZATION NOT FOUND"))
+                        return@post
+                    }
+                    val code = issuePasswordResetOtp(email)
+                    call.respond(
+                        HttpStatusCode.OK,
+                        MessageResponse("MANUAL RESET CODE FOR ${account.companyName} ($email): $code  •  VALID 15 MIN")
+                    )
+                }
             }
         }
     }.start(wait = true)
@@ -3697,6 +3969,8 @@ fun main() {
 @Serializable data class RegisterRequest(val companyName: String, val email: String, val password: String)
 @Serializable data class LoginRequest(val email: String, val password: String)
 @Serializable data class LoginResponse(val token: String, val message: String)
+@Serializable data class ForgotPasswordRequest(val email: String)
+@Serializable data class ResetPasswordRequest(val email: String, val code: String, val newPassword: String)
 @Serializable data class BalanceResponse(val balance: String)
 @Serializable data class TariffRequest(val pricePerGb: Double)
 @Serializable data class DrainOrgRequest(val email: String)
@@ -3841,6 +4115,7 @@ data class AdminOverviewResponse(
     val autoMintEnabled: Boolean,
     val paynowEnabled: Boolean,
     val aiScribeEnabled: Boolean = false,
+    val brevoEnabled: Boolean = false,
     val securityHardened: Boolean = true,
     val dbMode: String,
     val globalTariffPerGbUsd: Double,
