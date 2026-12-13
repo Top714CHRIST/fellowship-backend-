@@ -122,6 +122,10 @@ fun normalizeRoomMode(raw: String): String {
     return if (raw.trim().equals("BROADCAST", ignoreCase = true)) "BROADCAST" else "INTERACTIVE"
 }
 
+fun normalizeBillingMode(raw: String): String {
+    return if (raw.trim().equals("SPONSORED", ignoreCase = true)) "SPONSORED" else "STANDARD"
+}
+
 // Prevents duplicate Host entries (e.g. "FELLOWSHIP HQ (Host)" + "FELLOWSHIP HQ") in archived dossiers
 fun mergeDeduplicatedAttendees(existing: List<String>, extras: List<String>): List<String> {
     val result = mutableListOf<String>()
@@ -293,7 +297,7 @@ fun ApplicationCall.clientIpAddress(): String {
     return request.local.remoteHost
 }
 
-// --- NEON POSTGRESQL PERSISTENCE ENGINE (HIKARICP + ATOMIC SETTLEMENT + SCHEDULES + ARCHIVES + COMPLIANCE DELETION) ---
+// --- NEON POSTGRESQL PERSISTENCE ENGINE (DUAL-MODE STANDARD/SPONSORED + ATOMIC SETTLEMENT + SCHEDULES + ARCHIVES) ---
 object NeonDatabase {
     @Volatile
     private var dataSource: HikariDataSource? = null
@@ -380,6 +384,7 @@ object NeonDatabase {
                             scheduled_at_epoch_ms BIGINT NOT NULL DEFAULT 0,
                             room_code TEXT NOT NULL,
                             room_mode TEXT NOT NULL DEFAULT 'INTERACTIVE',
+                            billing_mode TEXT NOT NULL DEFAULT 'STANDARD',
                             status TEXT NOT NULL DEFAULT 'UPCOMING',
                             created_at TEXT NOT NULL DEFAULT ''
                         )
@@ -393,6 +398,7 @@ object NeonDatabase {
                             title TEXT NOT NULL,
                             room_code TEXT NOT NULL,
                             room_mode TEXT NOT NULL DEFAULT 'INTERACTIVE',
+                            billing_mode TEXT NOT NULL DEFAULT 'STANDARD',
                             started_at TEXT NOT NULL,
                             ended_at TEXT NOT NULL,
                             duration_seconds BIGINT NOT NULL DEFAULT 0,
@@ -412,6 +418,8 @@ object NeonDatabase {
 
                     // Safe schema migrations for existing Neon tables (preserves all existing rows)
                     st.execute("ALTER TABLE scheduled_sessions ADD COLUMN IF NOT EXISTS scheduled_at_epoch_ms BIGINT NOT NULL DEFAULT 0")
+                    st.execute("ALTER TABLE scheduled_sessions ADD COLUMN IF NOT EXISTS billing_mode TEXT NOT NULL DEFAULT 'SPONSORED'")
+                    st.execute("ALTER TABLE session_archives ADD COLUMN IF NOT EXISTS billing_mode TEXT NOT NULL DEFAULT 'SPONSORED'")
                     st.execute("ALTER TABLE session_archives ADD COLUMN IF NOT EXISTS attendees_json TEXT NOT NULL DEFAULT '[]'")
                     st.execute("ALTER TABLE session_archives ADD COLUMN IF NOT EXISTS executive_summary TEXT NOT NULL DEFAULT ''")
                     st.execute("ALTER TABLE session_archives ADD COLUMN IF NOT EXISTS dialogue_transcript TEXT NOT NULL DEFAULT ''")
@@ -419,7 +427,7 @@ object NeonDatabase {
                 }
             }
             dataSource = ds
-            println("NEON DB: Connected and schema verified (security, moderation, schedules, manual archives, AI notes & account deletion ready).")
+            println("NEON DB: Connected and schema verified (dual-mode Standard/Sponsored, security, moderation, schedules, archives & AI notes ready).")
         } catch (e: Exception) {
             System.err.println("NEON DB INIT FAILED — falling back to local JSON: ${e.message}")
             e.printStackTrace()
@@ -488,7 +496,7 @@ object NeonDatabase {
 
                     conn.prepareStatement(
                         """
-                        SELECT id, title, scheduled_for, scheduled_at_epoch_ms, room_code, room_mode, status, created_at
+                        SELECT id, title, scheduled_for, scheduled_at_epoch_ms, room_code, room_mode, billing_mode, status, created_at
                         FROM scheduled_sessions
                         WHERE host_email = ? AND status = 'UPCOMING'
                         ORDER BY CASE WHEN scheduled_at_epoch_ms > 0 THEN scheduled_at_epoch_ms ELSE 9223372036854775807 END ASC,
@@ -507,6 +515,7 @@ object NeonDatabase {
                                         scheduledAtEpochMs = rs.getLong("scheduled_at_epoch_ms"),
                                         roomCode = rs.getString("room_code"),
                                         roomMode = rs.getString("room_mode"),
+                                        billingMode = normalizeBillingMode(rs.getString("billing_mode").orEmpty()),
                                         status = rs.getString("status"),
                                         createdAt = rs.getString("created_at")
                                     )
@@ -517,7 +526,7 @@ object NeonDatabase {
 
                     conn.prepareStatement(
                         """
-                        SELECT id, title, room_code, room_mode, started_at, ended_at, duration_seconds,
+                        SELECT id, title, room_code, room_mode, billing_mode, started_at, ended_at, duration_seconds,
                                peak_guests, consumed_mb, estimated_cost_usd, termination_reason,
                                chat_transcript_json, attendees_json, executive_summary, dialogue_transcript, transcript_status
                         FROM session_archives
@@ -551,6 +560,7 @@ object NeonDatabase {
                                         title = rs.getString("title"),
                                         roomCode = rs.getString("room_code"),
                                         roomMode = rs.getString("room_mode"),
+                                        billingMode = normalizeBillingMode(rs.getString("billing_mode").orEmpty()),
                                         startedAt = rs.getString("started_at"),
                                         endedAt = rs.getString("ended_at"),
                                         durationSeconds = rs.getLong("duration_seconds"),
@@ -679,13 +689,17 @@ object NeonDatabase {
             ds.connection.use { conn ->
                 conn.prepareStatement(
                     """
-                    INSERT INTO scheduled_sessions (id, host_email, title, scheduled_for, scheduled_at_epoch_ms, room_code, room_mode, status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO scheduled_sessions (
+                        id, host_email, title, scheduled_for, scheduled_at_epoch_ms,
+                        room_code, room_mode, billing_mode, status, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (id) DO UPDATE SET
                         title = EXCLUDED.title,
                         scheduled_for = EXCLUDED.scheduled_for,
                         scheduled_at_epoch_ms = EXCLUDED.scheduled_at_epoch_ms,
                         room_mode = EXCLUDED.room_mode,
+                        billing_mode = EXCLUDED.billing_mode,
                         status = EXCLUDED.status
                     """.trimIndent()
                 ).use { ps ->
@@ -696,8 +710,9 @@ object NeonDatabase {
                     ps.setLong(5, session.scheduledAtEpochMs)
                     ps.setString(6, session.roomCode)
                     ps.setString(7, session.roomMode)
-                    ps.setString(8, session.status)
-                    ps.setString(9, session.createdAt)
+                    ps.setString(8, normalizeBillingMode(session.billingMode))
+                    ps.setString(9, session.status)
+                    ps.setString(10, session.createdAt)
                     ps.executeUpdate()
                 }
             }
@@ -735,12 +750,12 @@ object NeonDatabase {
                 conn.prepareStatement(
                     """
                     INSERT INTO session_archives (
-                        id, host_email, title, room_code, room_mode, started_at, ended_at,
+                        id, host_email, title, room_code, room_mode, billing_mode, started_at, ended_at,
                         duration_seconds, peak_guests, consumed_mb, estimated_cost_usd,
                         termination_reason, chat_transcript_json, attendees_json,
                         executive_summary, dialogue_transcript, transcript_status
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (id) DO NOTHING
                     """.trimIndent()
                 ).use { ps ->
@@ -749,18 +764,19 @@ object NeonDatabase {
                     ps.setString(3, archive.title)
                     ps.setString(4, archive.roomCode)
                     ps.setString(5, archive.roomMode)
-                    ps.setString(6, archive.startedAt)
-                    ps.setString(7, archive.endedAt)
-                    ps.setLong(8, archive.durationSeconds)
-                    ps.setInt(9, archive.peakGuests)
-                    ps.setDouble(10, archive.consumedMb)
-                    ps.setDouble(11, archive.estimatedCostUsd)
-                    ps.setString(12, archive.terminationReason)
-                    ps.setString(13, transcriptJson)
-                    ps.setString(14, attendeesJson)
-                    ps.setString(15, archive.executiveSummary)
-                    ps.setString(16, archive.dialogueTranscript)
-                    ps.setString(17, archive.transcriptStatus)
+                    ps.setString(6, normalizeBillingMode(archive.billingMode))
+                    ps.setString(7, archive.startedAt)
+                    ps.setString(8, archive.endedAt)
+                    ps.setLong(9, archive.durationSeconds)
+                    ps.setInt(10, archive.peakGuests)
+                    ps.setDouble(11, archive.consumedMb)
+                    ps.setDouble(12, archive.estimatedCostUsd)
+                    ps.setString(13, archive.terminationReason)
+                    ps.setString(14, transcriptJson)
+                    ps.setString(15, attendeesJson)
+                    ps.setString(16, archive.executiveSummary)
+                    ps.setString(17, archive.dialogueTranscript)
+                    ps.setString(18, archive.transcriptStatus)
                     ps.executeUpdate()
                 }
             }
@@ -1495,6 +1511,7 @@ data class ScheduledSessionRecord(
     val scheduledAtEpochMs: Long = 0L,
     val roomCode: String,
     val roomMode: String = "INTERACTIVE",
+    val billingMode: String = "STANDARD", // "STANDARD" (Own Data / Zoom-style) or "SPONSORED" (Host Data Shield)
     val status: String = "UPCOMING",
     val createdAt: String = ""
 )
@@ -1505,6 +1522,7 @@ data class SessionArchiveRecord(
     val title: String,
     val roomCode: String,
     val roomMode: String = "INTERACTIVE",
+    val billingMode: String = "STANDARD", // "STANDARD" or "SPONSORED"
     val startedAt: String,
     val endedAt: String,
     val durationSeconds: Long,
@@ -1549,6 +1567,11 @@ private val otpRandom = SecureRandom()
 
 private fun sha256Bytes(input: String): ByteArray =
     MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+
+private fun generateHostSecret(): String {
+    val bytes = ByteArray(18).also { otpRandom.nextBytes(it) }
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+}
 
 fun issuePasswordResetOtp(email: String): String {
     val cleanEmail = email.trim().lowercase(Locale.US)
@@ -1752,7 +1775,7 @@ suspend fun permanentlyDeleteHostAccount(account: HostAccount) {
     val targetEmail = account.email
 
     // 1. Terminate any live rooms owned by this organization without creating new archives
-    val ownedRooms = activeRooms.values.filter { it.hostEmail == targetEmail }
+    val ownedRooms = activeRooms.values.filter { !it.isQuickRoom && it.hostEmail == targetEmail }
     for (room in ownedRooms) {
         synchronized(room) {
             room.isActive = false
@@ -1881,15 +1904,19 @@ data class RoomParticipant(
 class SponsoredRoom(
     val code: String,
     val hostEmail: String,
+    val hostDisplayName: String,
     val title: String,
     val roomMode: String,
+    val billingMode: String, // "STANDARD" (Own Data / Zoom-style) or "SPONSORED" (Host Data Shield)
     val channelName: String,
     val agoraToken: String,
+    val isQuickRoom: Boolean = false,
+    val hostSecret: String = "",
     val startedAtMs: Long = System.currentTimeMillis(),
     val startedAtStr: String = nowCat("yyyy-MM-dd HH:mm"),
     @Volatile var isActive: Boolean = true,
     @Volatile var isLocked: Boolean = false,
-    @Volatile var maxDataCapMb: Double = 0.0, // 0.0 = unlimited (uses full host Data Shield)
+    @Volatile var maxDataCapMb: Double = 0.0, // Applies only in SPONSORED mode; 0.0 = full shield
     @Volatile var archived: Boolean = false,
     @Volatile var archiveId: String = "",
     @Volatile var totalConsumedMb: Double = 0.0,
@@ -1920,11 +1947,29 @@ fun findUpcomingScheduleByCode(code: String): Pair<HostAccount, ScheduledSession
     return null
 }
 
+private fun mintAgoraChannelAndToken(roomCode: String): Pair<String, String> {
+    val autoMint = isAutoTokenMintingEnabled()
+    val channelName = if (autoMint) "ROOM_$roomCode" else "SECTOR_ALPHA"
+    val mintedToken = if (autoMint) {
+        AgoraTokenGenerator.buildRtcToken(
+            appId = AGORA_APP_ID,
+            appCertificate = AGORA_APP_CERTIFICATE,
+            channelName = channelName,
+            uid = 0,
+            expireSeconds = 86_400
+        )
+    } else {
+        FALLBACK_TEMP_TOKEN
+    }
+    return channelName to mintedToken
+}
+
 suspend fun openLiveRoomForHost(
     account: HostAccount,
     requestedCode: String?,
     title: String,
     roomMode: String,
+    billingMode: String = "STANDARD",
     maxDataCapMb: Double = 0.0
 ): SponsoredRoom {
     account.activeRoomCode?.let { prevCode ->
@@ -1939,44 +1984,40 @@ suspend fun openLiveRoomForHost(
         generateUniqueRoomCode()
     }
 
-    val autoMint = isAutoTokenMintingEnabled()
-    val channelName = if (autoMint) "ROOM_$roomCode" else "SECTOR_ALPHA"
-    val mintedToken = if (autoMint) {
-        AgoraTokenGenerator.buildRtcToken(
-            appId = AGORA_APP_ID,
-            appCertificate = AGORA_APP_CERTIFICATE,
-            channelName = channelName,
-            uid = 0,
-            expireSeconds = 86_400
-        )
-    } else {
-        FALLBACK_TEMP_TOKEN
-    }
-
+    val (channelName, mintedToken) = mintAgoraChannelAndToken(roomCode)
     val cleanTitle = sanitizePipeField(title, 60).ifBlank { "${account.companyName} LIVE" }
     val cleanMode = normalizeRoomMode(roomMode)
-    val safeCapMb = if (maxDataCapMb.isFinite() && maxDataCapMb > 0.0) maxDataCapMb else 0.0
+    val cleanBilling = normalizeBillingMode(billingMode)
+    val safeCapMb = if (cleanBilling == "SPONSORED" && maxDataCapMb.isFinite() && maxDataCapMb > 0.0) {
+        maxDataCapMb
+    } else {
+        0.0
+    }
 
     val room = SponsoredRoom(
         code = roomCode,
         hostEmail = account.email,
+        hostDisplayName = account.companyName,
         title = cleanTitle,
         roomMode = cleanMode,
+        billingMode = cleanBilling,
         channelName = channelName,
         agoraToken = mintedToken,
+        isQuickRoom = false,
         maxDataCapMb = safeCapMb
     )
     room.attendeeNames.add("${account.companyName} (Host)")
+    val modeSummary = when {
+        cleanBilling == "STANDARD" -> "STANDARD FREE • OWN DATA"
+        safeCapMb > 0.0 -> "SPONSORED SHIELD • CAP ${String.format(Locale.US, "%.0f", safeCapMb)} MB"
+        else -> "SPONSORED SHIELD"
+    }
     room.chatLog.add(
         RoomChatMessage(
             timestamp = nowCat("HH:mm"),
             role = "SYSTEM",
             sender = "MAINFRAME",
-            text = if (safeCapMb > 0.0) {
-                "SESSION STARTED • $cleanTitle ($cleanMode • CAP ${String.format(Locale.US, "%.0f", safeCapMb)} MB)"
-            } else {
-                "SESSION STARTED • $cleanTitle ($cleanMode)"
-            }
+            text = "SESSION STARTED • $cleanTitle ($cleanMode • $modeSummary)"
         )
     )
 
@@ -1985,7 +2026,52 @@ suspend fun openLiveRoomForHost(
         account.activeRoomCode = roomCode
     }
 
-    pushStateToOrganization(account, "ROOM $roomCode OPENED • $cleanTitle")
+    pushStateToOrganization(account, "ROOM $roomCode OPENED ($cleanBilling) • $cleanTitle")
+    return room
+}
+
+// ZOOM-STYLE INSTANT FREE MEETING (NO ACCOUNT REQUIRED • OWN DATA • SECURED BY ONE-TIME HOST SECRET)
+fun openQuickStandardRoom(
+    hostName: String,
+    title: String,
+    roomMode: String
+): SponsoredRoom {
+    // Reap stale inactive or abandoned quick rooms older than 6 hours to keep RAM spotless
+    val now = System.currentTimeMillis()
+    activeRooms.entries.removeIf { (_, r) ->
+        r.isQuickRoom && (!r.isActive || (r.participants.isEmpty() && now - r.startedAtMs > 6 * 3_600_000L))
+    }
+
+    val roomCode = generateUniqueRoomCode()
+    val (channelName, mintedToken) = mintAgoraChannelAndToken(roomCode)
+    val cleanHost = sanitizePipeField(hostName, 32).ifBlank { "HOST" }
+    val cleanTitle = sanitizePipeField(title, 60).ifBlank { "${cleanHost.uppercase(Locale.US)}'S MEETING" }
+    val cleanMode = normalizeRoomMode(roomMode)
+    val secret = generateHostSecret()
+
+    val room = SponsoredRoom(
+        code = roomCode,
+        hostEmail = "",
+        hostDisplayName = cleanHost,
+        title = cleanTitle,
+        roomMode = cleanMode,
+        billingMode = "STANDARD",
+        channelName = channelName,
+        agoraToken = mintedToken,
+        isQuickRoom = true,
+        hostSecret = secret,
+        maxDataCapMb = 0.0
+    )
+    room.attendeeNames.add("$cleanHost (Host)")
+    room.chatLog.add(
+        RoomChatMessage(
+            timestamp = nowCat("HH:mm"),
+            role = "SYSTEM",
+            sender = "MAINFRAME",
+            text = "INSTANT MEETING STARTED • $cleanTitle ($cleanMode • STANDARD FREE)"
+        )
+    )
+    activeRooms[roomCode] = room
     return room
 }
 
@@ -2124,23 +2210,31 @@ suspend fun applyPaynowSettlement(
 }
 
 suspend fun broadcastRoomSync(room: SponsoredRoom) {
-    val account = hostAccounts[room.hostEmail] ?: return
-    val remainingMb: Double
-    val status: String
-    synchronized(account) {
-        remainingMb = account.dataPoolMb
-        val capLow = room.maxDataCapMb > 0.0 && (room.maxDataCapMb - room.totalConsumedMb) <= 50.0
-        status = when {
-            !room.isActive -> "ENDED"
-            remainingMb <= 0.0 -> "DEPLETED"
-            remainingMb <= 100.0 || capLow -> "LOW_DATA"
-            else -> "ACTIVE"
-        }
-    }
     val guestCount = room.participants.count { it.role == "GUEST" }
     if (guestCount > room.peakGuests) {
         room.peakGuests = guestCount
     }
+
+    val remainingMb: Double
+    val status: String
+    if (room.billingMode == "STANDARD") {
+        val account = if (room.hostEmail.isNotBlank()) hostAccounts[room.hostEmail] else null
+        remainingMb = account?.let { synchronized(it) { it.dataPoolMb } } ?: 0.0
+        status = if (!room.isActive) "ENDED" else "STANDARD"
+    } else {
+        val account = hostAccounts[room.hostEmail] ?: return
+        synchronized(account) {
+            remainingMb = account.dataPoolMb
+            val capLow = room.maxDataCapMb > 0.0 && (room.maxDataCapMb - room.totalConsumedMb) <= 50.0
+            status = when {
+                !room.isActive -> "ENDED"
+                remainingMb <= 0.0 -> "DEPLETED"
+                remainingMb <= 100.0 || capLow -> "LOW_DATA"
+                else -> "ACTIVE"
+            }
+        }
+    }
+
     val payload = "POOL_SYNC:$remainingMb|${room.totalConsumedMb}|$guestCount|$status"
     for (p in room.participants) {
         try {
@@ -2178,6 +2272,21 @@ suspend fun broadcastModerationState(room: SponsoredRoom) {
     }
 }
 
+// LIVE FLOATING EMOJI REACTIONS BROADCAST
+suspend fun broadcastRoomReaction(room: SponsoredRoom, emoji: String, senderName: String) {
+    val safeEmoji = sanitizePipeField(emoji, 8)
+    val safeSender = sanitizePipeField(senderName, 28)
+    if (safeEmoji.isBlank()) return
+    val payload = "REACTION:$safeEmoji|$safeSender"
+    for (p in room.participants) {
+        try {
+            p.session.send(Frame.Text(payload))
+        } catch (_: Exception) {
+            room.participants.remove(p)
+        }
+    }
+}
+
 suspend fun broadcastRoomChat(room: SponsoredRoom, msg: RoomChatMessage) {
     room.chatLog.add(msg)
     if (room.chatLog.size > 200) {
@@ -2200,14 +2309,14 @@ suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String): String {
             false
         } else {
             room.archived = true
-            if (room.archiveId.isBlank()) {
+            if (!room.isQuickRoom && room.archiveId.isBlank()) {
                 room.archiveId = "ARC-${System.currentTimeMillis()}-${Random.nextInt(100, 999)}"
             }
-            true
+            !room.isQuickRoom
         }
     }
 
-    val account = hostAccounts[room.hostEmail]
+    val account = if (!room.isQuickRoom && room.hostEmail.isNotBlank()) hostAccounts[room.hostEmail] else null
     if (account != null) {
         synchronized(account) {
             if (account.activeRoomCode == room.code) {
@@ -2220,7 +2329,11 @@ suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String): String {
     if (shouldArchive && account != null) {
         val endedAtStr = nowCat("yyyy-MM-dd HH:mm")
         val durationSec = ((System.currentTimeMillis() - room.startedAtMs) / 1000L).coerceAtLeast(1L)
-        val estimatedCostUsd = (room.totalConsumedMb / 1024.0) * globalTariffPerGbUsd
+        val estimatedCostUsd = if (room.billingMode == "SPONSORED") {
+            (room.totalConsumedMb / 1024.0) * globalTariffPerGbUsd
+        } else {
+            0.0
+        }
         room.chatLog.add(
             RoomChatMessage(
                 timestamp = nowCat("HH:mm"),
@@ -2235,6 +2348,7 @@ suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String): String {
             title = room.title,
             roomCode = room.code,
             roomMode = room.roomMode,
+            billingMode = room.billingMode,
             startedAt = room.startedAtStr,
             endedAt = endedAtStr,
             durationSeconds = durationSec,
@@ -2263,6 +2377,9 @@ suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String): String {
             room.participants.remove(p)
         }
     }
+    if (room.isQuickRoom) {
+        activeRooms.remove(room.code)
+    }
     if (account != null) {
         pushStateToOrganization(account, "ROOM ${room.code} ARCHIVED: ${reason.replace("_", " ")}")
     }
@@ -2271,6 +2388,16 @@ suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String): String {
 
 suspend fun processReportedDataUsage(room: SponsoredRoom, deltaMb: Double) {
     if (!room.isActive || deltaMb <= 0.0) return
+
+    // STANDARD MODE (ZOOM-STYLE): TRACK TRAFFIC TELEMETRY ONLY — ZERO SHIELD DEDUCTION & ZERO CUTOFF
+    if (room.billingMode == "STANDARD" || room.isQuickRoom) {
+        synchronized(room) {
+            room.totalConsumedMb += deltaMb
+        }
+        broadcastRoomSync(room)
+        return
+    }
+
     val account = hostAccounts[room.hostEmail] ?: return
 
     var depletedNow = false
@@ -2577,6 +2704,62 @@ fun main() {
                 call.respond(HttpStatusCode.OK, MessageResponse("PASSPHRASE RESET SUCCESSFUL. YOU MAY NOW LOG IN."))
             }
 
+            // 2C. PUBLIC INSTANT ZOOM-STYLE MEETING (1-TAP FREE HOSTING, NO ACCOUNT REQUIRED, OWN DATA)
+            post("/api/rooms/quick-create") {
+                val ip = call.clientIpAddress()
+                val retryAfterSec = SlidingWindowRateLimiter.checkAndRecord("quick-create:$ip", 8, 900_000L)
+                if (retryAfterSec > 0L) {
+                    call.response.header(HttpHeaders.RetryAfter, retryAfterSec.toString())
+                    call.respond(
+                        HttpStatusCode.TooManyRequests,
+                        MessageResponse("TOO MANY INSTANT MEETINGS CREATED. WAIT ${retryAfterSec}S.")
+                    )
+                    return@post
+                }
+
+                val req = runCatching { call.receive<QuickCreateRoomRequest>() }.getOrDefault(QuickCreateRoomRequest())
+                val cleanHost = sanitizePipeField(req.hostName, 32)
+                if (cleanHost.length < 2) {
+                    call.respond(HttpStatusCode.BadRequest, MessageResponse("ENTER YOUR NAME (2+ CHARS) TO HOST."))
+                    return@post
+                }
+
+                val room = openQuickStandardRoom(
+                    hostName = cleanHost,
+                    title = req.title,
+                    roomMode = req.roomMode
+                )
+                call.respond(
+                    HttpStatusCode.OK,
+                    CreateRoomResponse(
+                        roomCode = room.code,
+                        channelName = room.channelName,
+                        agoraToken = room.agoraToken,
+                        hostDataPoolMb = 0.0,
+                        tokenMode = if (isAutoTokenMintingEnabled()) "AUTO_MINTED" else "FALLBACK_TEMP",
+                        title = room.title,
+                        roomMode = room.roomMode,
+                        billingMode = "STANDARD",
+                        hostSecret = room.hostSecret
+                    )
+                )
+            }
+
+            post("/api/rooms/quick-close") {
+                val req = call.receive<QuickCloseRoomRequest>()
+                val room = activeRooms[req.roomCode.trim()]
+                if (room != null && room.isActive && room.isQuickRoom &&
+                    req.hostSecret.isNotBlank() &&
+                    MessageDigest.isEqual(
+                        req.hostSecret.toByteArray(Charsets.UTF_8),
+                        room.hostSecret.toByteArray(Charsets.UTF_8)
+                    )
+                ) {
+                    enforceRoomCutoff(room, "HOST_TERMINATED_SESSION")
+                }
+                call.respond(HttpStatusCode.OK, CloseRoomResponse(message = "INSTANT MEETING ENDED"))
+            }
+
             // 3. ISOLATED PER-ORGANIZATION HOST ENDPOINTS
             authenticate("auth-jwt") {
                 fun ApplicationCall.currentHost(): HostAccount? {
@@ -2784,7 +2967,7 @@ fun main() {
                     }
                 }
 
-                // SCHEDULE ENGINE: CREATE A RESERVED 6-DIGIT MEETING WITH EXACT TIMESTAMP
+                // SCHEDULE ENGINE: CREATE A RESERVED 6-DIGIT MEETING (SUPPORTS STANDARD FREE OR SPONSORED SHIELD)
                 post("/api/schedules/create") {
                     val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
                     val req = call.receive<CreateScheduleRequest>()
@@ -2806,13 +2989,14 @@ fun main() {
                         scheduledAtEpochMs = req.scheduledAtEpochMs.coerceAtLeast(0L),
                         roomCode = reservedCode,
                         roomMode = normalizeRoomMode(req.roomMode),
+                        billingMode = normalizeBillingMode(req.billingMode),
                         status = "UPCOMING",
                         createdAt = nowCat("yyyy-MM-dd HH:mm:ss")
                     )
                     account.scheduledSessions.add(0, record)
                     sortSchedulesChronologically(account)
                     persistScheduledSession(account.email, record)
-                    pushStateToOrganization(account, "SCHEDULED: ${record.title} (CODE ${record.roomCode})")
+                    pushStateToOrganization(account, "SCHEDULED (${record.billingMode}): ${record.title} (CODE ${record.roomCode})")
 
                     call.respond(
                         HttpStatusCode.OK,
@@ -2834,11 +3018,12 @@ fun main() {
                         return@post
                     }
 
+                    val cleanBilling = normalizeBillingMode(sched.billingMode)
                     val poolAvailable = synchronized(account) { account.dataPoolMb }
-                    if (poolAvailable <= 0.0) {
+                    if (cleanBilling == "SPONSORED" && poolAvailable <= 0.0) {
                         call.respond(
                             HttpStatusCode.PaymentRequired,
-                            MessageResponse("HOST DATA SHIELD DEPLETED. ALLOCATE DATA POOL FIRST.")
+                            MessageResponse("HOST DATA SHIELD DEPLETED. ALLOCATE DATA POOL OR SWITCH TO STANDARD MODE.")
                         )
                         return@post
                     }
@@ -2850,7 +3035,8 @@ fun main() {
                         account = account,
                         requestedCode = sched.roomCode,
                         title = sched.title,
-                        roomMode = sched.roomMode
+                        roomMode = sched.roomMode,
+                        billingMode = cleanBilling
                     )
                     call.respond(
                         HttpStatusCode.OK,
@@ -2861,7 +3047,8 @@ fun main() {
                             hostDataPoolMb = poolAvailable,
                             tokenMode = if (isAutoTokenMintingEnabled()) "AUTO_MINTED" else "FALLBACK_TEMP",
                             title = room.title,
-                            roomMode = room.roomMode
+                            roomMode = room.roomMode,
+                            billingMode = room.billingMode
                         )
                     )
                 }
@@ -3029,23 +3216,27 @@ fun main() {
                     )
                 }
 
+                // DUAL-MODE ROOM CREATOR: STANDARD (FREE / OWN DATA) OR SPONSORED (HOST DATA SHIELD)
                 post("/api/rooms/create") {
                     val account = call.currentHost() ?: return@post call.respond(HttpStatusCode.Unauthorized)
+                    val req = runCatching { call.receive<CreateRoomRequest>() }.getOrDefault(CreateRoomRequest())
+                    val cleanBilling = normalizeBillingMode(req.billingMode)
                     val poolAvailable = synchronized(account) { account.dataPoolMb }
-                    if (poolAvailable <= 0.0) {
+
+                    if (cleanBilling == "SPONSORED" && poolAvailable <= 0.0) {
                         call.respond(
                             HttpStatusCode.PaymentRequired,
-                            MessageResponse("HOST DATA SHIELD DEPLETED. ALLOCATE DATA POOL FIRST.")
+                            MessageResponse("HOST DATA SHIELD DEPLETED. ALLOCATE DATA POOL OR SWITCH TO STANDARD MODE.")
                         )
                         return@post
                     }
 
-                    val req = runCatching { call.receive<CreateRoomRequest>() }.getOrDefault(CreateRoomRequest())
                     val room = openLiveRoomForHost(
                         account = account,
                         requestedCode = null,
                         title = req.title.ifBlank { "${account.companyName} LIVE COMMS" },
                         roomMode = req.roomMode,
+                        billingMode = cleanBilling,
                         maxDataCapMb = req.maxDataCapMb
                     )
                     call.respond(
@@ -3057,7 +3248,8 @@ fun main() {
                             hostDataPoolMb = poolAvailable,
                             tokenMode = if (isAutoTokenMintingEnabled()) "AUTO_MINTED" else "FALLBACK_TEMP",
                             title = room.title,
-                            roomMode = room.roomMode
+                            roomMode = room.roomMode,
+                            billingMode = room.billingMode
                         )
                     )
                 }
@@ -3067,7 +3259,7 @@ fun main() {
                     val req = call.receive<CloseRoomRequest>()
                     val room = activeRooms[req.roomCode]
                     var closedArchiveId = room?.archiveId.orEmpty()
-                    if (room != null && room.isActive && room.hostEmail == account.email) {
+                    if (room != null && room.isActive && !room.isQuickRoom && room.hostEmail == account.email) {
                         closedArchiveId = enforceRoomCutoff(room, "HOST_TERMINATED_SESSION")
                     }
                     call.respond(
@@ -3087,7 +3279,7 @@ fun main() {
 // === START OF Main.kt — BATCH 3 OF 3 (PASTE BELOW B2)     ===
 // ============================================================
 
-            // GOOGLE PLAY MANDATORY COMPLIANCE: PUBLIC PRIVACY POLICY PAGE
+            // GOOGLE PLAY MANDATORY COMPLIANCE: PUBLIC PRIVACY POLICY PAGE (ALIGNED WITH DATA SAFETY FORM)
             get("/privacy") {
                 val html = """
                     <!DOCTYPE html>
@@ -3113,32 +3305,34 @@ fun main() {
                             <h1>FELLOWSHIP PRIVACY POLICY</h1>
                             <div class="sub">PACKAGE: zw.co.fellowship.app  •  EFFECTIVE: DECEMBER 2026</div>
 
-                            <p>Fellowship provides host-sponsored audio and video conferencing for organizations and their invited guests. This Privacy Policy explains what data we collect, why we collect it, which service providers process it, and how you can permanently delete your account and data.</p>
+                            <p>Fellowship provides real-time audio and video conferencing in two optional modes: <b>Standard Mode</b> (participants connect using their own internet or mobile data) and <b>Host-Sponsored Mode</b> (organizations manage and meter dedicated room bandwidth shields). This Privacy Policy explains what data we collect, why we collect it, which service providers process it on our behalf, and how you can permanently delete your account and data.</p>
 
                             <h2>1. INFORMATION WE COLLECT</h2>
                             <ul>
                                 <li><b>Host Account Details:</b> Organization name, email address, and a salted PBKDF2-HMAC-SHA256 cryptographic hash of your password (we never store plaintext passwords).</li>
-                                <li><b>Guest Session Details:</b> Guests do not create accounts. Guests enter a 6-digit access code and a chosen display name to join a Host-sponsored room.</li>
-                                <li><b>Camera, Microphone &amp; Bluetooth Audio:</b> Accessed strictly during active audio/video rooms with your explicit device permission.</li>
-                                <li><b>In-Room Chat &amp; Session Metadata:</b> Room titles, attendee display names, in-room text messages, session duration, and sponsored data consumption (MB) saved to the Host's session archive.</li>
-                                <li><b>Optional AI Scribe Audio:</b> Only when a Host explicitly turns on <b>AI Scribe</b> during a live session (indicated by a visible live recording badge to all participants), mixed session audio is uploaded once the call ends to generate an executive summary and verbatim transcript.</li>
-                                <li><b>Voluntary Payments:</b> When a Host tops up Vault Liquidity via Paynow Zimbabwe, we record transaction references, payment method, and deposit amounts. Fellowship does not store card numbers, EcoCash PINs, or OneMoney PINs.</li>
+                                <li><b>Instant Host &amp; Guest Session Details:</b> Instant hosts and guests do not need to create accounts. They enter a chosen display name and a 6-digit access code to host or join a live room.</li>
+                                <li><b>Camera, Microphone &amp; Bluetooth Audio:</b> Accessed strictly during active audio/video rooms with your explicit device permission. Live video and audio streams are transmitted ephemerally and never recorded unless optional AI Scribe is enabled by a registered Host.</li>
+                                <li><b>In-Room Chat, Reactions &amp; Session Metadata:</b> Room titles, attendee display names, in-room text messages, session duration, and data usage telemetry saved to a registered Host's session archive. Instant Quick Rooms are cleared from memory when the session ends.</li>
+                                <li><b>Optional AI Scribe Audio:</b> Only when a registered Host explicitly turns on <b>AI Scribe</b> during a live session (indicated by a visible live recording badge to all participants), mixed session audio is uploaded once the call ends to generate an executive summary and verbatim transcript, after which the temporary audio file is immediately deleted.</li>
+                                <li><b>Voluntary Payments:</b> When a Host tops up Vault Liquidity via Paynow Zimbabwe, we record transaction references, payment method, and deposit amounts. Optional mobile numbers entered for EcoCash/OneMoney Express are forwarded ephemerally to Paynow and are not stored in our database. Fellowship never collects or stores card numbers, EcoCash PINs, or OneMoney PINs.</li>
+                                <li><b>Technical Diagnostics &amp; Device Identifiers:</b> Real-time network quality metrics, call bitrate/MB telemetry, and technical SDK session/device identifiers collected by our real-time media engine (Agora RTC) to maintain call stability, echo cancellation, and abuse prevention.</li>
                             </ul>
 
                             <h2>2. HOW WE USE DATA &amp; SERVICE PROVIDERS</h2>
                             <ul>
-                                <li><b>Agora RTC:</b> Routes encrypted real-time audio and video streams during live meetings.</li>
-                                <li><b>Google Gemini API:</b> Processes uploaded session audio and speaker timelines solely when the Host enables optional AI Scribe transcription.</li>
+                                <li><b>Agora RTC:</b> Routes encrypted real-time audio and video streams and collects technical call diagnostics and session device IDs during live meetings.</li>
+                                <li><b>Google Gemini API:</b> Processes uploaded session audio and speaker timelines solely when a registered Host enables optional AI Scribe transcription.</li>
+                                <li><b>Brevo (Transactional Email):</b> Dispatches one-time 6-digit password recovery codes to registered Host email addresses upon explicit reset request.</li>
                                 <li><b>Paynow Zimbabwe:</b> Processes voluntary Host liquidity deposits via Web Checkout, InnBucks, EcoCash, or OneMoney.</li>
-                                <li><b>Cloud Infrastructure (Render &amp; Neon PostgreSQL):</b> Securely hosts authentication, live room signaling, bandwidth metering, scheduled sessions, and Host archives over TLS/HTTPS.</li>
+                                <li><b>Cloud Infrastructure (Render &amp; Neon PostgreSQL):</b> Securely hosts authentication, live room signaling, bandwidth metering, scheduled sessions, and Host archives over encrypted TLS/HTTPS connections.</li>
                             </ul>
-                            <p>We never sell personal data or display third-party advertising.</p>
+                            <p>We never sell personal data, never share data with third-party data brokers, and never display third-party advertising.</p>
 
                             <h2>3. DATA RETENTION &amp; DELETION</h2>
                             <ul>
                                 <li><b>Session Dossiers:</b> Archived session dossiers remain accessible to the Host until manually deleted inside the app.</li>
-                                <li><b>Permanent Account Deletion:</b> Hosts can permanently delete their account, active/scheduled rooms, chat logs, and archived dossiers at any time inside the Fellowship app under <b>Dashboard → Privacy &amp; Account Settings</b>, or online at <a href="$PUBLIC_BASE_URL/delete-account">$PUBLIC_BASE_URL/delete-account</a>.</li>
-                                <li><b>Financial Compliance Records:</b> Minimal anonymized Paynow transaction references (with your email redacted) may be retained solely as required for financial audit and tax compliance.</li>
+                                <li><b>Permanent Account Deletion:</b> Registered Hosts can permanently delete their account, active/scheduled rooms, chat logs, and archived dossiers at any time inside the Fellowship app under <b>Dashboard → Privacy &amp; Account Settings</b>, or online at <a href="$PUBLIC_BASE_URL/delete-account">$PUBLIC_BASE_URL/delete-account</a>.</li>
+                                <li><b>Financial Compliance Records:</b> Minimal anonymized Paynow transaction references (with your email permanently redacted) may be retained solely as required for financial audit and tax compliance.</li>
                             </ul>
 
                             <div class="box">
@@ -3317,7 +3511,7 @@ fun main() {
                 call.respondText(html, ContentType.Text.Html)
             }
 
-            // 4. PUBLIC GUEST ROOM JOIN (RATE LIMITED + ROOM LOCK CHECK + NAMED GUESTS + SCHEDULED STATUS)
+            // 4. PUBLIC GUEST ROOM JOIN (DUAL-MODE STANDARD/SPONSORED + QUICK ROOMS + LOCK CHECK + SCHEDULED STATUS)
             post("/api/rooms/join") {
                 val ip = call.clientIpAddress()
                 val retryAfterSec = SlidingWindowRateLimiter.checkAndRecord("join:$ip", 20, 300_000L)
@@ -3341,13 +3535,20 @@ fun main() {
                 val cleanCode = req.roomCode.trim()
                 val cleanGuestName = sanitizePipeField(req.guestName, 32)
                 val room = activeRooms[cleanCode]
-                val hostAccount = room?.let { hostAccounts[it.hostEmail] }
+                val hostAccount = if (room != null && !room.isQuickRoom && room.hostEmail.isNotBlank()) {
+                    hostAccounts[room.hostEmail]
+                } else {
+                    null
+                }
+                val isSponsored = room?.billingMode == "SPONSORED"
                 val poolAvailable = hostAccount?.let { synchronized(it) { it.dataPoolMb } } ?: 0.0
-                val isHostRejoining = hostAccount != null &&
+                val hostLabel = room?.hostDisplayName?.ifBlank { hostAccount?.companyName.orEmpty() }
+                    ?: hostAccount?.companyName.orEmpty()
+                val isHostRejoining = room != null && !room.isQuickRoom && hostAccount != null &&
                     cleanGuestName.equals(hostAccount.companyName, ignoreCase = true)
 
                 when {
-                    room == null || !room.isActive || hostAccount == null -> {
+                    room == null || !room.isActive || (!room.isQuickRoom && hostAccount == null) -> {
                         val upcoming = findUpcomingScheduleByCode(cleanCode)
                         if (upcoming != null) {
                             val (schedHost, sched) = upcoming
@@ -3361,6 +3562,7 @@ fun main() {
                                     hostCompany = schedHost.companyName,
                                     title = sched.title,
                                     roomMode = sched.roomMode,
+                                    billingMode = sched.billingMode,
                                     message = "${sched.title} IS SCHEDULED FOR ${sched.scheduledFor} • WAITING FOR ${schedHost.companyName} TO START."
                                 )
                             )
@@ -3373,7 +3575,7 @@ fun main() {
                                     agoraToken = "",
                                     hostDataPoolMb = 0.0,
                                     hostCompany = "",
-                                    message = "INVALID OR EXPIRED HOST ACCESS CODE."
+                                    message = "INVALID OR EXPIRED MEETING CODE."
                                 )
                             )
                         }
@@ -3386,14 +3588,15 @@ fun main() {
                                 channelName = "",
                                 agoraToken = "",
                                 hostDataPoolMb = 0.0,
-                                hostCompany = hostAccount.companyName,
+                                hostCompany = hostLabel,
                                 title = room.title,
                                 roomMode = room.roomMode,
-                                message = "ROOM IS LOCKED BY ${hostAccount.companyName}. NEW ENTRIES ARE CLOSED."
+                                billingMode = room.billingMode,
+                                message = "ROOM IS LOCKED BY $hostLabel. NEW ENTRIES ARE CLOSED."
                             )
                         )
                     }
-                    poolAvailable <= 0.0 -> {
+                    isSponsored && poolAvailable <= 0.0 -> {
                         call.respond(
                             HttpStatusCode.Forbidden,
                             JoinRoomResponse(
@@ -3401,9 +3604,10 @@ fun main() {
                                 channelName = "",
                                 agoraToken = "",
                                 hostDataPoolMb = 0.0,
-                                hostCompany = hostAccount.companyName,
+                                hostCompany = hostLabel,
                                 title = room.title,
                                 roomMode = room.roomMode,
+                                billingMode = room.billingMode,
                                 message = "HOST DATA SHIELD DEPLETED (0.00 MB)."
                             )
                         )
@@ -3418,11 +3622,16 @@ fun main() {
                                 allowed = true,
                                 channelName = room.channelName,
                                 agoraToken = room.agoraToken,
-                                hostDataPoolMb = poolAvailable,
-                                hostCompany = hostAccount.companyName,
+                                hostDataPoolMb = if (isSponsored) poolAvailable else 0.0,
+                                hostCompany = hostLabel,
                                 title = room.title,
                                 roomMode = room.roomMode,
-                                message = "SPONSORED BY ${hostAccount.companyName} • FREE ENTRY"
+                                billingMode = room.billingMode,
+                                message = if (isSponsored) {
+                                    "SPONSORED BY $hostLabel • DATA SHIELD ACTIVE"
+                                } else {
+                                    "HOSTED BY $hostLabel • STANDARD MEETING"
+                                }
                             )
                         )
                     }
@@ -3464,18 +3673,36 @@ fun main() {
                 }
             }
 
-            // 6. LIVE ROOM METERING, ROSTER, CHAT, HOST MODERATION & CUTOFF WEBSOCKET
+            // 6. LIVE ROOM METERING, ROSTER, CHAT, EMOJI REACTIONS, HOST MODERATION & CUTOFF WEBSOCKET
             webSocket("/ws/room/{code}") {
                 val code = call.parameters["code"] ?: ""
-                val role = call.request.queryParameters["role"]?.uppercase() ?: "GUEST"
+                val requestedRole = call.request.queryParameters["role"]?.uppercase() ?: "GUEST"
+                val providedSecret = call.request.queryParameters["secret"].orEmpty()
                 val rawName = call.request.queryParameters["name"].orEmpty()
                 val room = activeRooms[code]
-                val hostAccount = room?.let { hostAccounts[it.hostEmail] }
+                val hostAccount = if (room != null && !room.isQuickRoom && room.hostEmail.isNotBlank()) {
+                    hostAccounts[room.hostEmail]
+                } else {
+                    null
+                }
 
-                if (room == null || !room.isActive || hostAccount == null) {
+                if (room == null || !room.isActive || (!room.isQuickRoom && hostAccount == null)) {
                     send(Frame.Text("CUTOFF:ROOM_NOT_ACTIVE"))
                     close(CloseReason(CloseReason.Codes.NORMAL, "Room inactive"))
                     return@webSocket
+                }
+
+                // Prevent role spoofing on Quick Rooms using the one-time hostSecret
+                val role = if (requestedRole == "HOST" && room.isQuickRoom) {
+                    val secretOk = providedSecret.isNotBlank() &&
+                        room.hostSecret.isNotBlank() &&
+                        MessageDigest.isEqual(
+                            providedSecret.toByteArray(Charsets.UTF_8),
+                            room.hostSecret.toByteArray(Charsets.UTF_8)
+                        )
+                    if (secretOk) "HOST" else "GUEST"
+                } else {
+                    requestedRole
                 }
 
                 if (role == "GUEST" && room.isLocked) {
@@ -3484,14 +3711,14 @@ fun main() {
                     return@webSocket
                 }
 
-                if (hostAccount.dataPoolMb <= 0.0) {
+                if (room.billingMode == "SPONSORED" && (hostAccount == null || hostAccount.dataPoolMb <= 0.0)) {
                     send(Frame.Text("CUTOFF:HOST_DATA_SHIELD_DEPLETED"))
                     close(CloseReason(CloseReason.Codes.NORMAL, "Shield depleted"))
                     return@webSocket
                 }
 
                 val displayName = sanitizePipeField(rawName, 32).ifBlank {
-                    if (role == "HOST") hostAccount.companyName else "GUEST"
+                    if (role == "HOST") room.hostDisplayName else "GUEST"
                 }
 
                 val participant = RoomParticipant(
@@ -3500,7 +3727,7 @@ fun main() {
                     displayName = displayName
                 )
                 room.participants.add(participant)
-                if (role == "GUEST" && !displayName.equals(hostAccount.companyName, ignoreCase = true)) {
+                if (role == "GUEST" && !displayName.equals(room.hostDisplayName, ignoreCase = true)) {
                     room.attendeeNames.add(displayName)
                 }
 
@@ -3543,6 +3770,10 @@ fun main() {
                                         broadcastModerationState(room)
                                     }
                                 }
+                                text.startsWith("REACTION:") -> {
+                                    val emoji = text.removePrefix("REACTION:").trim()
+                                    broadcastRoomReaction(room, emoji, participant.displayName)
+                                }
                                 text.startsWith("CHAT:") -> {
                                     val body = text.removePrefix("CHAT:")
                                     val parts = body.split("|", limit = 2)
@@ -3571,7 +3802,7 @@ fun main() {
                                             RoomChatMessage(
                                                 timestamp = nowCat("HH:mm"),
                                                 role = "ANNOUNCE",
-                                                sender = hostAccount.companyName,
+                                                sender = room.hostDisplayName,
                                                 text = cleanMsg
                                             )
                                         )
@@ -3681,8 +3912,8 @@ fun main() {
                                     room.raisedHandUids.clear()
                                     broadcastModerationState(room)
                                 }
-                                // --- PHASE 2 PUSH 3: LIVE PER-ROOM DATA CAP UPDATE ---
-                                text.startsWith("SET_DATA_CAP:") && role == "HOST" -> {
+                                // --- PHASE 2 PUSH 3: LIVE PER-ROOM DATA CAP UPDATE (SPONSORED MODE ONLY) ---
+                                text.startsWith("SET_DATA_CAP:") && role == "HOST" && room.billingMode == "SPONSORED" -> {
                                     val capMb = text.removePrefix("SET_DATA_CAP:").trim().toDoubleOrNull() ?: 0.0
                                     room.maxDataCapMb = if (capMb.isFinite() && capMb > 0.0) capMb else 0.0
                                     broadcastModerationState(room)
@@ -3724,15 +3955,21 @@ fun main() {
                         val roomCode = acc.activeRoomCode
                         val room = roomCode?.let { activeRooms[it] }
                         val guests = room?.participants?.count { it.role == "GUEST" } ?: 0
+                        val roomDisplay = when {
+                            room != null && room.isActive -> "${room.code} (${if (room.billingMode == "SPONSORED") "SPN" else "STD"})"
+                            roomCode != null -> roomCode
+                            else -> "NONE"
+                        }
                         AdminOrgOverview(
                             companyName = acc.companyName,
                             email = acc.email,
                             liquidityFormatted = String.format(Locale.US, "%,.2f", acc.liquidityUsd),
                             dataPoolMbFormatted = String.format(Locale.US, "%.2f", acc.dataPoolMb),
-                            activeRoomCode = roomCode ?: "NONE",
+                            activeRoomCode = roomDisplay,
                             connectedGuests = guests
                         )
                     }
+                    val activeQuickCount = activeRooms.values.count { it.isQuickRoom && it.isActive }
                     call.respond(
                         HttpStatusCode.OK,
                         AdminOverviewResponse(
@@ -3744,6 +3981,7 @@ fun main() {
                             dbMode = if (NeonDatabase.isConnected) "NEON POSTGRES" else "LOCAL JSON",
                             globalTariffPerGbUsd = globalTariffPerGbUsd,
                             connectedDevices = allConnectedDashboards.size,
+                            activeQuickRooms = activeQuickCount,
                             organizations = orgs
                         )
                     )
@@ -3777,7 +4015,7 @@ fun main() {
                         <body>
                             <div class="card">
                                 <h1>MOTHER COMMAND HOUSE</h1>
-                                <p>GLOBAL PRODUCER CONTROL • PASSWORD PROTECTED • PBKDF2 + BREVO OTP + RATE-LIMITED</p>
+                                <p>GLOBAL PRODUCER CONTROL • DUAL-MODE (STANDARD + SPONSORED) • PBKDF2 + BREVO OTP</p>
                                 <div class="banner">
                                     <div id="tokenEngineBadge">AGORA: LOADING...</div>
                                     <div id="paynowBadge">PAYNOW: LOADING...</div>
@@ -3785,7 +4023,7 @@ fun main() {
                                     <div id="brevoBadge">BREVO: LOADING...</div>
                                     <div id="secBadge">SECURITY: LOADING...</div>
                                     <div id="dbBadge">DB: LOADING...</div>
-                                    <div id="countsBadge">ORGS: 0 | DEVICES: 0</div>
+                                    <div id="countsBadge">ORGS: 0 | QUICK: 0 | DEVICES: 0</div>
                                 </div>
                                 <label>GLOBAL PRICE PER 1 GB SPONSORED POOL (USD) — BROADCASTS TO ALL CHILD APPS</label>
                                 <div class="row">
@@ -3839,6 +4077,7 @@ fun main() {
                                         document.getElementById('dbBadge').innerHTML = 'DB: ' + dbBadge;
                                         document.getElementById('countsBadge').innerHTML =
                                             'ORGS: <b style="color:#00F0FF">' + data.organizations.length +
+                                            '</b>  |  QUICK ROOMS: <b style="color:#FFB300">' + (data.activeQuickRooms || 0) +
                                             '</b>  |  DEVICES: <b style="color:#00E676">' + data.connectedDevices + '</b>';
 
                                         let rowsHtml = '';
@@ -3935,10 +4174,10 @@ fun main() {
                     }
                     persistAccount(account)
                     val liveRoom = account.activeRoomCode?.let { activeRooms[it] }
-                    if (liveRoom != null && liveRoom.isActive) {
+                    if (liveRoom != null && liveRoom.isActive && liveRoom.billingMode == "SPONSORED") {
                         broadcastRoomSync(liveRoom)
                         enforceRoomCutoff(liveRoom, "HOST_DATA_SHIELD_DEPLETED")
-                        call.respond(HttpStatusCode.OK, MessageResponse("${account.companyName} DRAINED TO 0 MB • ROOM ${liveRoom.code} CUT OFF!"))
+                        call.respond(HttpStatusCode.OK, MessageResponse("${account.companyName} DRAINED TO 0 MB • SPONSORED ROOM ${liveRoom.code} CUT OFF!"))
                     } else {
                         pushStateToOrganization(account, "SHIELD DRAINED TO 0.00 MB (TEST)")
                         call.respond(HttpStatusCode.OK, MessageResponse("${account.companyName} SHIELD DRAINED TO 0.00 MB"))
@@ -3982,9 +4221,23 @@ data class TopUpPoolRequest(
 )
 
 @Serializable
+data class QuickCreateRoomRequest(
+    val hostName: String = "",
+    val title: String = "",
+    val roomMode: String = "INTERACTIVE"
+)
+
+@Serializable
+data class QuickCloseRoomRequest(
+    val roomCode: String,
+    val hostSecret: String = ""
+)
+
+@Serializable
 data class CreateRoomRequest(
     val title: String = "",
     val roomMode: String = "INTERACTIVE",
+    val billingMode: String = "STANDARD",
     val maxDataCapMb: Double = 0.0
 )
 
@@ -3993,7 +4246,8 @@ data class CreateScheduleRequest(
     val title: String,
     val scheduledFor: String,
     val scheduledAtEpochMs: Long = 0L,
-    val roomMode: String = "INTERACTIVE"
+    val roomMode: String = "INTERACTIVE",
+    val billingMode: String = "STANDARD"
 )
 
 @Serializable
@@ -4071,7 +4325,9 @@ data class CreateRoomResponse(
     val hostDataPoolMb: Double,
     val tokenMode: String,
     val title: String = "LIVE SESSION",
-    val roomMode: String = "INTERACTIVE"
+    val roomMode: String = "INTERACTIVE",
+    val billingMode: String = "STANDARD",
+    val hostSecret: String = ""
 )
 
 @Serializable
@@ -4089,6 +4345,7 @@ data class JoinRoomResponse(
     val hostCompany: String,
     val title: String = "LIVE SESSION",
     val roomMode: String = "INTERACTIVE",
+    val billingMode: String = "STANDARD",
     val message: String
 )
 
@@ -4120,6 +4377,7 @@ data class AdminOverviewResponse(
     val dbMode: String,
     val globalTariffPerGbUsd: Double,
     val connectedDevices: Int,
+    val activeQuickRooms: Int = 0,
     val organizations: List<AdminOrgOverview>
 )
 
