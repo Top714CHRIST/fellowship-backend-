@@ -1,5 +1,5 @@
 // ============================================================
-// === START OF Main.kt — BATCH 1 OF 3 (REPLACE FULL FILE)  ===
+// === START OF Main.kt — BATCH 1 OF 3 (REPLACE BATCH 1)    ===
 // ============================================================
 
 import com.auth0.jwt.JWT
@@ -79,7 +79,7 @@ val GEMINI_MODEL: String = System.getenv("GEMINI_MODEL")?.trim().orEmpty().ifBla
 val GEMINI_FALLBACK_MODEL: String = System.getenv("GEMINI_FALLBACK_MODEL")?.trim().orEmpty().ifBlank { "gemini-3.8-flash" }
 val GEMINI_LITE_FALLBACK_MODEL: String = System.getenv("GEMINI_LITE_FALLBACK_MODEL")?.trim().orEmpty().ifBlank { "gemini-3.5-flash-lite" }
 
-// Brevo Transactional Email API (Password Recovery OTPs via HTTPS — bypasses Render SMTP blocks)
+// Brevo Transactional Email API (Signup Verification & Password Recovery OTPs via HTTPS — bypasses Render SMTP blocks)
 val BREVO_API_KEY: String = System.getenv("BREVO_API_KEY")?.trim().orEmpty()
 val BREVO_SENDER_NAME: String = System.getenv("BREVO_SENDER_NAME")?.trim().orEmpty().ifBlank { "Fellowship Support" }
 
@@ -90,6 +90,19 @@ val EXECUTIVE_STARTING_LIQUIDITY_USD: Double = System.getenv("EXECUTIVE_STARTING
 val DEFAULT_TARIFF_PER_GB_USD: Double = System.getenv("DEFAULT_TARIFF_PER_GB_USD")?.toDoubleOrNull() ?: 1_000_000.00
 
 val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+private val STRICT_EMAIL_REGEX = Regex("^[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,24}$")
+
+fun isValidEmailAddress(email: String): Boolean {
+    val clean = email.trim()
+    if (clean.length !in 5..254) return false
+    if (clean.contains("..") || clean.startsWith(".") || clean.endsWith(".")) return false
+    val atIdx = clean.indexOf('@')
+    if (atIdx <= 0 || atIdx != clean.lastIndexOf('@')) return false
+    val domain = clean.substring(atIdx + 1)
+    if (domain.startsWith("-") || domain.endsWith("-") || domain.startsWith(".")) return false
+    return STRICT_EMAIL_REGEX.matches(clean)
+}
 
 fun isAutoTokenMintingEnabled(): Boolean {
     return AGORA_APP_CERTIFICATE.length == 32 &&
@@ -140,30 +153,21 @@ fun mergeDeduplicatedAttendees(existing: List<String>, extras: List<String>): Li
     return result
 }
 
-// --- BREVO HTTPS TRANSACTIONAL EMAIL GATEWAY (OTP PASSWORD RECOVERY) ---
+// --- BREVO HTTPS TRANSACTIONAL EMAIL GATEWAY (SIGNUP VERIFICATION & PASSWORD RECOVERY OTPS) ---
 object BrevoEmailGateway {
     private const val ENDPOINT = "https://api.brevo.com/v3/smtp/email"
 
-    suspend fun sendPasswordResetOtp(
+    private suspend fun dispatchEmail(
         toEmail: String,
-        companyName: String,
-        otpCode: String
+        toName: String,
+        subject: String,
+        htmlBody: String,
+        textBody: String,
+        logTag: String
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         if (BREVO_API_KEY.isBlank()) {
             return@withContext false to "BREVO_API_KEY not configured on server."
         }
-
-        val htmlBody = """
-            <div style="background:#04060A;color:#FFFFFF;font-family:Arial,sans-serif;padding:28px;border-radius:16px;max-width:480px;margin:0 auto;border:1px solid #00F0FF;">
-              <h2 style="color:#00F0FF;letter-spacing:3px;margin:0 0 8px 0;">FELLOWSHIP VAULT</h2>
-              <p style="color:#8B9EB7;font-size:12px;margin:0 0 20px 0;">PASSWORD RECOVERY REQUEST FOR <b>$companyName</b></p>
-              <p style="color:#C5D1E0;font-size:14px;line-height:1.5;">Use this 6-digit one-time code in the Fellowship app to reset your organization passphrase. It expires in <b>15 minutes</b>.</p>
-              <div style="background:#0A0F1A;border:2px solid #00E676;border-radius:12px;padding:18px;text-align:center;margin:20px 0;">
-                <span style="font-size:32px;font-weight:900;letter-spacing:10px;color:#00E676;">$otpCode</span>
-              </div>
-              <p style="color:#8B9EB7;font-size:11px;margin:0;">If you did not request this reset, you can safely ignore this email.</p>
-            </div>
-        """.trimIndent()
 
         val payloadBytes = buildJsonObject {
             putJsonObject("sender") {
@@ -173,12 +177,12 @@ object BrevoEmailGateway {
             putJsonArray("to") {
                 addJsonObject {
                     put("email", toEmail)
-                    put("name", companyName)
+                    put("name", toName)
                 }
             }
-            put("subject", "Fellowship Reset Code: $otpCode")
+            put("subject", subject)
             put("htmlContent", htmlBody)
-            put("textContent", "Fellowship Vault password reset code for $companyName: $otpCode (valid for 15 minutes).")
+            put("textContent", textBody)
         }.toString().toByteArray(Charsets.UTF_8)
 
         try {
@@ -199,16 +203,70 @@ object BrevoEmailGateway {
             conn.disconnect()
 
             if (code in 200..299) {
-                println("BREVO OTP SENT: to=$toEmail http=$code")
+                println("BREVO $logTag SENT: to=$toEmail http=$code")
                 true to "OTP dispatched."
             } else {
-                System.err.println("BREVO OTP FAILED: http=$code body=${resp.take(300)}")
+                System.err.println("BREVO $logTag FAILED: http=$code body=${resp.take(300)}")
                 false to "Email gateway rejected request (HTTP $code)."
             }
         } catch (e: Exception) {
-            System.err.println("BREVO OTP ERROR: ${e.message}")
+            System.err.println("BREVO $logTag ERROR: ${e.message}")
             false to "Email gateway connection error."
         }
+    }
+
+    suspend fun sendRegistrationVerificationOtp(
+        toEmail: String,
+        companyName: String,
+        otpCode: String
+    ): Pair<Boolean, String> {
+        val htmlBody = """
+            <div style="background:#04060A;color:#FFFFFF;font-family:Arial,sans-serif;padding:28px;border-radius:16px;max-width:480px;margin:0 auto;border:1px solid #00E676;">
+              <h2 style="color:#00F0FF;letter-spacing:3px;margin:0 0 8px 0;">FELLOWSHIP VERIFICATION</h2>
+              <p style="color:#8B9EB7;font-size:12px;margin:0 0 20px 0;">NEW ORGANIZATION REGISTRATION FOR <b>$companyName</b></p>
+              <p style="color:#C5D1E0;font-size:14px;line-height:1.5;">Enter this 6-digit verification code in the Fellowship app to confirm your real email address and activate your organization account. It expires in <b>15 minutes</b>.</p>
+              <div style="background:#0A0F1A;border:2px solid #00E676;border-radius:12px;padding:18px;text-align:center;margin:20px 0;">
+                <span style="font-size:32px;font-weight:900;letter-spacing:10px;color:#00E676;">$otpCode</span>
+              </div>
+              <p style="color:#8B9EB7;font-size:11px;margin:0;">Verifying your email ensures you can always recover your account and receive important notices. If you did not request this, ignore this email.</p>
+            </div>
+        """.trimIndent()
+
+        return dispatchEmail(
+            toEmail = toEmail,
+            toName = companyName,
+            subject = "Verify Fellowship Account: $otpCode",
+            htmlBody = htmlBody,
+            textBody = "Fellowship verification code for $companyName: $otpCode (valid for 15 minutes).",
+            logTag = "SIGNUP OTP"
+        )
+    }
+
+    suspend fun sendPasswordResetOtp(
+        toEmail: String,
+        companyName: String,
+        otpCode: String
+    ): Pair<Boolean, String> {
+        val htmlBody = """
+            <div style="background:#04060A;color:#FFFFFF;font-family:Arial,sans-serif;padding:28px;border-radius:16px;max-width:480px;margin:0 auto;border:1px solid #00F0FF;">
+              <h2 style="color:#00F0FF;letter-spacing:3px;margin:0 0 8px 0;">FELLOWSHIP VAULT</h2>
+              <p style="color:#8B9EB7;font-size:12px;margin:0 0 20px 0;">PASSWORD RECOVERY REQUEST FOR <b>$companyName</b></p>
+              <p style="color:#C5D1E0;font-size:14px;line-height:1.5;">Use this 6-digit one-time code in the Fellowship app to reset your organization passphrase. It expires in <b>15 minutes</b>.</p>
+              <div style="background:#0A0F1A;border:2px solid #00E676;border-radius:12px;padding:18px;text-align:center;margin:20px 0;">
+                <span style="font-size:32px;font-weight:900;letter-spacing:10px;color:#00E676;">$otpCode</span>
+              </div>
+              <p style="color:#8B9EB7;font-size:11px;margin:0;">If you did not request this reset, you can safely ignore this email.</p>
+            </div>
+        """.trimIndent()
+
+        return dispatchEmail(
+            toEmail = toEmail,
+            toName = companyName,
+            subject = "Fellowship Reset Code: $otpCode",
+            htmlBody = htmlBody,
+            textBody = "Fellowship Vault password reset code for $companyName: $otpCode (valid for 15 minutes).",
+            logTag = "RESET OTP"
+        )
     }
 }
 
@@ -427,7 +485,7 @@ object NeonDatabase {
                 }
             }
             dataSource = ds
-            println("NEON DB: Connected and schema verified (dual-mode Standard/Sponsored, security, moderation, schedules, archives & AI notes ready).")
+            println("NEON DB: Connected and schema verified (dual-mode Standard/Sponsored, verified signups, security, moderation, schedules, archives & AI notes ready).")
         } catch (e: Exception) {
             System.err.println("NEON DB INIT FAILED — falling back to local JSON: ${e.message}")
             e.printStackTrace()
@@ -1462,7 +1520,7 @@ object AgoraTokenGenerator {
 }
 
 // ============================================================
-// === END OF Main.kt — BATCH 1 OF 3 (PASTE BATCH 2 BELOW)  ===
+// === END OF Main.kt — BATCH 1 OF 3 (KEEP BATCH 3 AS-IS)   ===
 // ============================================================
 // ============================================================
 // === START OF Main.kt — BATCH 2 OF 3 (PASTE BELOW B1)     ===
@@ -1555,14 +1613,30 @@ val allConnectedDashboards = CopyOnWriteArraySet<DefaultWebSocketServerSession>(
 val activeRooms = ConcurrentHashMap<String, SponsoredRoom>()
 val paymentTransactions = ConcurrentHashMap<String, PaynowTransactionRecord>()
 
-// --- PASSWORD RECOVERY OTP STORE (SHA-256 HASHED, 15-MIN EXPIRY, MAX 5 ATTEMPTS) ---
+// --- PASSWORD RECOVERY & PRE-SIGNUP EMAIL VERIFICATION OTP STORES (SHA-256 HASHED, 15-MIN EXPIRY, MAX 5 ATTEMPTS) ---
 data class PasswordResetOtp(
     val codeHash: ByteArray,
     val expiresAtMs: Long,
     @Volatile var attempts: Int = 0
 )
 
+data class PendingRegistrationOtp(
+    val companyName: String,
+    val email: String,
+    val passwordHash: String,
+    val codeHash: ByteArray,
+    val expiresAtMs: Long,
+    @Volatile var attempts: Int = 0
+)
+
+@Serializable
+data class VerifyRegistrationRequest(
+    val email: String,
+    val code: String
+)
+
 val passwordResetOtps = ConcurrentHashMap<String, PasswordResetOtp>()
+val pendingRegistrationOtps = ConcurrentHashMap<String, PendingRegistrationOtp>()
 private val otpRandom = SecureRandom()
 
 private fun sha256Bytes(input: String): ByteArray =
@@ -1571,6 +1645,50 @@ private fun sha256Bytes(input: String): ByteArray =
 private fun generateHostSecret(): String {
     val bytes = ByteArray(18).also { otpRandom.nextBytes(it) }
     return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+}
+
+fun issueRegistrationOtp(companyName: String, email: String, passwordHash: String): String {
+    val now = System.currentTimeMillis()
+    if (pendingRegistrationOtps.size > 1000) {
+        pendingRegistrationOtps.entries.removeIf { it.value.expiresAtMs < now }
+    }
+    val cleanEmail = email.trim().lowercase(Locale.US)
+    val code = (otpRandom.nextInt(900_000) + 100_000).toString()
+    pendingRegistrationOtps[cleanEmail] = PendingRegistrationOtp(
+        companyName = companyName,
+        email = cleanEmail,
+        passwordHash = passwordHash,
+        codeHash = sha256Bytes("reg:$cleanEmail:$code"),
+        expiresAtMs = now + 900_000L, // 15 minutes
+        attempts = 0
+    )
+    return code
+}
+
+fun verifyAndConsumeRegistrationOtp(email: String, rawCode: String): Triple<Boolean, String, PendingRegistrationOtp?> {
+    val cleanEmail = email.trim().lowercase(Locale.US)
+    val cleanCode = rawCode.trim()
+    val entry = pendingRegistrationOtps[cleanEmail]
+        ?: return Triple(false, "NO ACTIVE VERIFICATION CODE. REQUEST A NEW ONE.", null)
+
+    if (System.currentTimeMillis() > entry.expiresAtMs) {
+        pendingRegistrationOtps.remove(cleanEmail)
+        return Triple(false, "VERIFICATION CODE EXPIRED. REQUEST A NEW ONE.", null)
+    }
+
+    val expected = sha256Bytes("reg:$cleanEmail:$cleanCode")
+    val matches = MessageDigest.isEqual(expected, entry.codeHash)
+    if (!matches) {
+        entry.attempts += 1
+        if (entry.attempts >= 5) {
+            pendingRegistrationOtps.remove(cleanEmail)
+            return Triple(false, "TOO MANY WRONG CODES. REQUEST A NEW ONE.", null)
+        }
+        return Triple(false, "INVALID 6-DIGIT CODE (${5 - entry.attempts} ATTEMPTS LEFT).", null)
+    }
+
+    pendingRegistrationOtps.remove(cleanEmail)
+    return Triple(true, "VERIFIED", entry)
 }
 
 fun issuePasswordResetOtp(email: String): String {
@@ -1803,6 +1921,7 @@ suspend fun permanentlyDeleteHostAccount(account: HostAccount) {
     // 3. Remove account from live memory and redact email PII in cached payment references
     hostAccounts.remove(targetEmail)
     passwordResetOtps.remove(targetEmail)
+    pendingRegistrationOtps.remove(targetEmail)
     synchronized(paymentLock) {
         for ((ref, tx) in paymentTransactions) {
             if (tx.hostEmail == targetEmail) {
@@ -1868,7 +1987,7 @@ fun initializeMainframeStorage() {
         }
     }
 
-    // Ensure default executive account always exists (hashed with PBKDF2-HMAC-SHA256)
+    // Default executive account (host@fellowship.com) is always preserved untouched
     val defaultEmail = "host@fellowship.com"
     if (!hostAccounts.containsKey(defaultEmail)) {
         val defaultAcc = HostAccount(
@@ -2036,7 +2155,6 @@ fun openQuickStandardRoom(
     title: String,
     roomMode: String
 ): SponsoredRoom {
-    // Reap stale inactive or abandoned quick rooms older than 6 hours to keep RAM spotless
     val now = System.currentTimeMillis()
     activeRooms.entries.removeIf { (_, r) ->
         r.isQuickRoom && (!r.isActive || (r.participants.isEmpty() && now - r.startedAtMs > 6 * 3_600_000L))
@@ -2363,7 +2481,6 @@ suspend fun enforceRoomCutoff(room: SponsoredRoom, reason: String): String {
             transcriptStatus = "NONE"
         )
         account.archivedSessions.add(0, archive)
-        // Keep RAM bounded without ever auto-deleting persisted rows in Neon PostgreSQL
         while (account.archivedSessions.size > 100) {
             account.archivedSessions.removeAt(account.archivedSessions.size - 1)
         }
@@ -2510,47 +2627,135 @@ fun main() {
                 call.respond(HttpStatusCode.OK, MessageResponse("FELLOWSHIP MOTHER MAINFRAME ONLINE"))
             }
 
-            // 1. MULTI-TENANT ORGANIZATION REGISTRATION (RATE LIMITED + PBKDF2 HASHED)
+            // 1. DIRECT UNVERIFIED /register LOCKED DOWN TO PREVENT FAKE-EMAIL SIGNUPS
             post("/register") {
+                call.respond(
+                    HttpStatusCode.BadRequest,
+                    MessageResponse("EMAIL VERIFICATION REQUIRED. PLEASE UPDATE THE APP AND VERIFY YOUR 6-DIGIT EMAIL CODE.")
+                )
+            }
+
+            // 1A. VERIFIED ORGANIZATION REGISTRATION — STEP 1: VALIDATE & SEND 6-DIGIT BREVO OTP
+            post("/api/auth/register/request-code") {
                 val ip = call.clientIpAddress()
-                val retryAfterSec = SlidingWindowRateLimiter.checkAndRecord("register:$ip", 5, 3_600_000L)
-                if (retryAfterSec > 0L) {
-                    call.response.header(HttpHeaders.RetryAfter, retryAfterSec.toString())
+                val ipWait = SlidingWindowRateLimiter.checkAndRecord("reg-req-ip:$ip", 6, 3_600_000L)
+                if (ipWait > 0L) {
+                    call.response.header(HttpHeaders.RetryAfter, ipWait.toString())
                     call.respond(
                         HttpStatusCode.TooManyRequests,
-                        MessageResponse("TOO MANY REGISTRATION ATTEMPTS. TRY AGAIN IN ${retryAfterSec}S.")
+                        MessageResponse("TOO MANY REGISTRATION REQUESTS. WAIT ${ipWait}S AND RETRY.")
                     )
                     return@post
                 }
 
                 val req = call.receive<RegisterRequest>()
                 val email = req.email.trim().lowercase(Locale.US)
-                val company = req.companyName.trim().uppercase(Locale.US).ifBlank { "ORGANIZATION" }
+                val company = sanitizePipeField(req.companyName, 60).uppercase(Locale.US)
                 val password = req.password.trim()
 
-                if (email.isBlank() || !email.contains("@") || password.length < 4) {
-                    call.respond(HttpStatusCode.BadRequest, MessageResponse("VALID EMAIL & 4+ CHAR PASSPHRASE REQUIRED."))
+                if (company.length < 2) {
+                    call.respond(HttpStatusCode.BadRequest, MessageResponse("ENTER YOUR ORGANIZATION / TEAM NAME (2+ CHARS)."))
+                    return@post
+                }
+                if (!isValidEmailAddress(email)) {
+                    call.respond(HttpStatusCode.BadRequest, MessageResponse("ENTER A REAL, VALID EMAIL ADDRESS."))
+                    return@post
+                }
+                if (password.length < 4) {
+                    call.respond(HttpStatusCode.BadRequest, MessageResponse("PASSPHRASE MUST BE AT LEAST 4 CHARACTERS."))
                     return@post
                 }
                 if (hostAccounts.containsKey(email)) {
-                    call.respond(HttpStatusCode.Conflict, MessageResponse("ORGANIZATION ALREADY REGISTERED."))
+                    call.respond(HttpStatusCode.Conflict, MessageResponse("ORGANIZATION EMAIL ALREADY REGISTERED. SIGN IN OR RESET PASSPHRASE."))
+                    return@post
+                }
+
+                val emailWait = SlidingWindowRateLimiter.checkAndRecord("reg-req-email:$email", 3, 900_000L)
+                if (emailWait > 0L) {
+                    call.response.header(HttpHeaders.RetryAfter, emailWait.toString())
+                    call.respond(
+                        HttpStatusCode.TooManyRequests,
+                        MessageResponse("VERIFICATION CODE ALREADY SENT. WAIT ${emailWait}S BEFORE REQUESTING ANOTHER.")
+                    )
                     return@post
                 }
 
                 val hashedPassword = withContext(Dispatchers.Default) { PasswordHasher.hash(password) }
-                val newAcc = HostAccount(
-                    email = email,
+                val otpCode = issueRegistrationOtp(company, email, hashedPassword)
+                val (sent, errMsg) = BrevoEmailGateway.sendRegistrationVerificationOtp(
+                    toEmail = email,
                     companyName = company,
-                    password = hashedPassword,
+                    otpCode = otpCode
+                )
+
+                if (sent) {
+                    call.respond(
+                        HttpStatusCode.OK,
+                        MessageResponse("6-DIGIT VERIFICATION CODE SENT TO $email (VALID 15 MIN).")
+                    )
+                } else {
+                    pendingRegistrationOtps.remove(email)
+                    call.respond(
+                        HttpStatusCode.BadGateway,
+                        MessageResponse("EMAIL VERIFICATION UNAVAILABLE ($errMsg). CHECK ADDRESS OR TRY AGAIN.")
+                    )
+                }
+            }
+
+            // 1B. VERIFIED ORGANIZATION REGISTRATION — STEP 2: VERIFY 6-DIGIT OTP & CREATE ACCOUNT
+            post("/api/auth/register/verify") {
+                val ip = call.clientIpAddress()
+                val retryAfterSec = SlidingWindowRateLimiter.checkAndRecord("reg-ver-ip:$ip", 12, 900_000L)
+                if (retryAfterSec > 0L) {
+                    call.response.header(HttpHeaders.RetryAfter, retryAfterSec.toString())
+                    call.respond(
+                        HttpStatusCode.TooManyRequests,
+                        MessageResponse("TOO MANY VERIFICATION ATTEMPTS. WAIT ${retryAfterSec}S.")
+                    )
+                    return@post
+                }
+
+                val req = call.receive<VerifyRegistrationRequest>()
+                val email = req.email.trim().lowercase(Locale.US)
+                val code = req.code.trim()
+
+                if (!isValidEmailAddress(email) || code.length != 6 || !code.all { it.isDigit() }) {
+                    call.respond(HttpStatusCode.BadRequest, MessageResponse("VALID EMAIL AND 6-DIGIT CODE REQUIRED."))
+                    return@post
+                }
+                if (hostAccounts.containsKey(email)) {
+                    pendingRegistrationOtps.remove(email)
+                    call.respond(HttpStatusCode.Conflict, MessageResponse("ORGANIZATION ALREADY REGISTERED."))
+                    return@post
+                }
+
+                val (ok, msg, pending) = verifyAndConsumeRegistrationOtp(email, code)
+                if (!ok || pending == null) {
+                    call.respond(HttpStatusCode.Unauthorized, MessageResponse(msg))
+                    return@post
+                }
+
+                val newAcc = HostAccount(
+                    email = pending.email,
+                    companyName = pending.companyName,
+                    password = pending.passwordHash,
                     liquidityUsd = STARTING_LIQUIDITY_USD,
                     dataPoolMb = STARTING_POOL_MB
                 )
-                hostAccounts[email] = newAcc
+                val existing = hostAccounts.putIfAbsent(pending.email, newAcc)
+                if (existing != null) {
+                    call.respond(HttpStatusCode.Conflict, MessageResponse("ORGANIZATION ALREADY REGISTERED."))
+                    return@post
+                }
+
                 persistAccount(newAcc)
-                call.respond(HttpStatusCode.OK, MessageResponse("ORGANIZATION REGISTERED: $company"))
+                call.respond(
+                    HttpStatusCode.OK,
+                    MessageResponse("EMAIL VERIFIED • ORGANIZATION REGISTERED: ${pending.companyName}")
+                )
             }
 
-            // 2. MULTI-TENANT HOST AUTHENTICATION (RATE LIMITED + PBKDF2 VERIFY & AUTO-MIGRATE)
+            // 2. MULTI-TENANT HOST AUTHENTICATION (UNTOUCHED — host@fellowship.com & ALL EXISTING ORGS LOG IN DIRECTLY)
             post("/login") {
                 val ip = call.clientIpAddress()
                 val retryAfterSec = SlidingWindowRateLimiter.checkAndRecord("login:$ip", 10, 900_000L)
@@ -2575,7 +2780,6 @@ fun main() {
                 }
 
                 if (account != null && passwordValid) {
-                    // Seamlessly upgrade legacy plaintext passwords in Neon on first login
                     if (!PasswordHasher.isHashed(account.password)) {
                         val upgradedHash = withContext(Dispatchers.Default) {
                             PasswordHasher.hash(credentials.password)
@@ -2613,7 +2817,7 @@ fun main() {
 
                 val req = call.receive<ForgotPasswordRequest>()
                 val email = req.email.trim().lowercase(Locale.US)
-                if (email.isBlank() || !email.contains("@")) {
+                if (!isValidEmailAddress(email)) {
                     call.respond(HttpStatusCode.BadRequest, MessageResponse("ENTER A VALID ORGANIZATION EMAIL."))
                     return@post
                 }
@@ -2630,7 +2834,6 @@ fun main() {
 
                 val account = hostAccounts[email]
                 if (account == null) {
-                    // Generic response prevents account-enumeration attacks
                     call.respond(
                         HttpStatusCode.OK,
                         MessageResponse("IF THAT ORGANIZATION EMAIL IS REGISTERED, A 6-DIGIT CODE HAS BEEN SENT.")
@@ -2675,7 +2878,7 @@ fun main() {
                 val code = req.code.trim()
                 val newPassword = req.newPassword.trim()
 
-                if (email.isBlank() || code.length != 6 || newPassword.length < 4) {
+                if (!isValidEmailAddress(email) || code.length != 6 || newPassword.length < 4) {
                     call.respond(
                         HttpStatusCode.BadRequest,
                         MessageResponse("VALID EMAIL, 6-DIGIT CODE, AND 4+ CHAR NEW PASSPHRASE REQUIRED.")
@@ -3273,7 +3476,7 @@ fun main() {
             }
 
 // ============================================================
-// === END OF Main.kt — BATCH 2 OF 3 (PASTE BATCH 3 BELOW)  ===
+// === END OF Main.kt — BATCH 2 OF 3 (KEEP BATCH 3 AS-IS)   ===
 // ============================================================
 // ============================================================
 // === START OF Main.kt — BATCH 3 OF 3 (PASTE BELOW B2)     ===
